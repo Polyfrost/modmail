@@ -46,7 +46,9 @@ pub struct BotReply {
 	#[serde(default)]
 	pub components: Option<Value>,
 	#[serde(default)]
-	pub update: bool
+	pub update: bool,
+	#[serde(default)]
+	pub ephemeral: bool
 }
 
 #[derive(Debug, Serialize)]

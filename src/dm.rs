@@ -323,7 +323,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 	let Some(reply) = reply else {
 		return;
 	};
-	let Some(payload) = reply_body(&reply, false) else {
+	let Some(payload) = reply_body(&reply, reply.ephemeral && !reply.update) else {
 		return;
 	};
 	let Ok(bytes) = serde_json::to_vec(&payload) else {
