@@ -79,6 +79,7 @@ async fn start(config: Config) -> Result<(), String> {
 		Pointer::new(Arc::new(model))
 	));
 	stream.spawn(service.clone());
-	gateway::run(service, &config.tokens).await;
+	gateway::run(service.clone(), &config.tokens).await;
+	service.stop_all_typing();
 	Ok(())
 }

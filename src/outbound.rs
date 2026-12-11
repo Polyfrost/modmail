@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use serde_json::{Map, Value, json};
 use twilight_model::id::{
@@ -21,6 +21,9 @@ use crate::{
 	serial::Lane,
 	service::{Begin, Service}
 };
+
+const TYPING_EVERY: Duration = Duration::from_secs(8);
+const TYPING_CAP: Duration = Duration::from_mins(2);
 
 fn text<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
 	item.get(key).and_then(Value::as_str)
@@ -62,10 +65,20 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 			_ => None
 		}
 	};
+	let typing = match (kind, &lane) {
+		("DeliverMessage", Some(Lane::Outbound(slot, user))) => {
+			let key = (*slot, user.clone());
+			service.typing_ticket(&key).map(|seq| (key, seq))
+		}
+		_ => None
+	};
 	let kind = kind.to_owned();
 	let job = {
 		let service = service.clone();
 		async move {
+			if let Some((key, seq)) = &typing {
+				service.stop_typing(key, *seq);
+			}
 			let ack = handle(&service, &kind, &delivery_id, &item).await;
 			let posted =
 				text(&ack, "discord_message_id").and_then(parse_id::<MessageMarker>);
@@ -278,14 +291,32 @@ async fn remove_old_panel(service: &Service, item: &Value, posted: Id<MessageMar
 	}
 }
 
-pub async fn typing(service: Arc<Service>, item: Value) {
+pub fn typing(service: &Arc<Service>, item: Value) {
+	let (Some(slot), Some(user)) = (slot_of(&item), text(&item, "discord_user_id"))
+	else {
+		return;
+	};
+	let key = (slot, user.to_owned());
+	let task = tokio::spawn(keep_typing(service.clone(), item));
+	service.start_typing(key, task.abort_handle());
+}
+
+async fn keep_typing(service: Arc<Service>, item: Value) {
 	let Some(bot) = slot_of(&item).and_then(|slot| service.bot(slot)) else {
 		return;
 	};
-	let Ok(channel_id) = user_channel(&service, bot, &item).await else {
-		return;
-	};
-	if let Err(error) = bot.http.create_typing_trigger(channel_id).await {
-		tracing::debug!(slot = bot.slot, error = %SendError::Http(error), "typing indicator failed");
-	}
+	let _ = tokio::time::timeout(TYPING_CAP, async {
+		let Ok(channel_id) = user_channel(&service, bot, &item).await else {
+			return;
+		};
+		let mut every = tokio::time::interval(TYPING_EVERY);
+		loop {
+			every.tick().await;
+			if let Err(error) = bot.http.create_typing_trigger(channel_id).await {
+				tracing::debug!(slot = bot.slot, error = %SendError::Http(error), "typing indicator failed");
+				return;
+			}
+		}
+	})
+	.await;
 }
