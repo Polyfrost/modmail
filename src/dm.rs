@@ -315,6 +315,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 			tracing::warn!(slot, %error, "couldn't relay a button press");
 			Some(BotReply {
 				content: Some(FALLBACK.to_owned()),
+				update: true,
 				..BotReply::default()
 			})
 		}
