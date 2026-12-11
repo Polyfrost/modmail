@@ -1,0 +1,7 @@
+/target
+/pointer-model/.venv
+/pointer-model/.cache
+/pointer-model/out
+/pointer-model/work
+__pycache__/
+*.onnx

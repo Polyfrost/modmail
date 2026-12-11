@@ -1,0 +1,5 @@
+{
+	"reply_separator": " [reply to] ",
+	"chain_marker": " [chain: to-author]",
+	"max_length": 128
+}

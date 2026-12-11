@@ -1,0 +1,9 @@
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.15.0+cu132
+transformers==5.15.1
+tokenizers==0.22.2
+scikit-learn==1.9.1
+numpy==2.5.5
+onnx==1.23.2
+onnxscript==0.7.2
+onnxruntime==1.32.0
