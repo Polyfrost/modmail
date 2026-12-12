@@ -9,6 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 const DIR: &str = "pointer-model/out";
+const MIN_PRECISION: f64 = 0.98;
 
 fn sha256(path: &Path) -> Result<String, String> {
 	let file =
@@ -66,11 +67,15 @@ fn check() -> Result<(), String> {
 			metrics_path.display()
 		)
 	})?;
-	if field(&metrics, "passed") != Some("true") {
+	let checked_at = field(&metrics, "min_precision")
+		.and_then(|value| value.parse::<f64>().ok())
+		.unwrap_or(0.0);
+	if field(&metrics, "passed") != Some("true") || checked_at < MIN_PRECISION {
 		let precision = field(&metrics, "precision").unwrap_or("unknown");
 		return Err(format!(
-			"{} records a failed launch check (precision {precision}, needs 0.95). A \
-			 model under 95% precision can't ship.",
+			"{} records a failed launch check (precision {precision}, checked against \
+			 {checked_at}, needs {MIN_PRECISION}). A model under 98% precision can't \
+			 ship.",
 			metrics_path.display()
 		));
 	}

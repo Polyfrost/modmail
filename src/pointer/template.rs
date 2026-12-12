@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_json::Value;
 use twilight_model::channel::Attachment;
 
 const TEMPLATE: &str = include_str!("../../pointer-model/template.json");
@@ -7,6 +8,10 @@ const TEMPLATE: &str = include_str!("../../pointer-model/template.json");
 pub struct Template {
 	pub reply_separator: String,
 	pub chain_marker: String,
+	pub earlier_separator: String,
+	pub earlier_joiner: String,
+	pub earlier_count: usize,
+	pub earlier_window_secs: i64,
 	pub max_length: usize
 }
 
@@ -16,8 +21,18 @@ impl Template {
 			.map_err(|error| format!("pointer-model/template.json is invalid: {error}"))
 	}
 
-	pub fn input(&self, text: &str, replied: Option<&str>, chain: bool) -> String {
-		match replied.filter(|replied| !replied.is_empty()) {
+	pub fn matches(trained: &Value) -> bool {
+		serde_json::from_str::<Value>(TEMPLATE).is_ok_and(|template| &template == trained)
+	}
+
+	pub fn input(
+		&self,
+		text: &str,
+		replied: Option<&str>,
+		chain: bool,
+		earlier: &[String]
+	) -> String {
+		let mut out = match replied.filter(|replied| !replied.is_empty()) {
 			None => text.to_owned(),
 			Some(replied) => {
 				let marker = if chain {
@@ -27,7 +42,18 @@ impl Template {
 				};
 				format!("{text}{marker}{}{replied}", self.reply_separator)
 			}
+		};
+		let earlier: Vec<&str> = earlier
+			.iter()
+			.map(String::as_str)
+			.filter(|line| !line.is_empty())
+			.take(self.earlier_count)
+			.collect();
+		if !earlier.is_empty() {
+			out.push_str(&self.earlier_separator);
+			out.push_str(&earlier.join(&self.earlier_joiner));
 		}
+		out
 	}
 }
 
