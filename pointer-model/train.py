@@ -23,9 +23,10 @@ from sklearn.linear_model import LogisticRegression
 from torch import nn
 from transformers import AutoModel, AutoTokenizer
 
-MIN_PRECISION = 0.95
+MIN_PRECISION = 0.98
 MAX_LATENCY_MS = 20.0
-TRADEOFF_TARGETS = (0.95, 0.90, 0.85)
+TRADEOFF_TARGETS = (0.995, 0.99, 0.98, 0.95)
+LIVE_SPLITS = ("train", "val", "test")
 DEFAULT_MODELS = [
     "intfloat/multilingual-e5-small",
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
@@ -35,6 +36,9 @@ DEFAULT_MODELS = [
 TEMPLATE = json.loads((HERE / "template.json").read_text(encoding="utf-8"))
 REPLY_SEPARATOR = TEMPLATE["reply_separator"]
 CHAIN_MARKER = TEMPLATE["chain_marker"]
+EARLIER_SEPARATOR = TEMPLATE["earlier_separator"]
+EARLIER_JOINER = TEMPLATE["earlier_joiner"]
+EARLIER_COUNT = int(TEMPLATE["earlier_count"])
 MAX_LENGTH = int(TEMPLATE["max_length"])
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -57,11 +61,15 @@ def normalize(text):
     return " / ".join(line for line in lines if line)
 
 
-def model_input(text, replied, chain):
-    if not replied:
-        return text
-    marker = CHAIN_MARKER if chain else ""
-    return f"{text}{marker}{REPLY_SEPARATOR}{replied}"
+def model_input(text, replied, chain, earlier=()):
+    out = text
+    if replied:
+        marker = CHAIN_MARKER if chain else ""
+        out = f"{text}{marker}{REPLY_SEPARATOR}{replied}"
+    earlier = [line for line in earlier if line][:EARLIER_COUNT]
+    if earlier:
+        out += EARLIER_SEPARATOR + EARLIER_JOINER.join(earlier)
+    return out
 
 
 def label_of(fragment):
@@ -163,6 +171,35 @@ def parse_export(path):
     return examples
 
 
+def parse_live(path):
+    examples = []
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        label = row.get("label")
+        if label not in ("YES", "HARD NO", "NO", "BORDERLINE"):
+            raise ValueError(f"{Path(path).name} line {number}: unknown label {label!r}")
+        split = row.get("split")
+        if split not in LIVE_SPLITS:
+            raise ValueError(f"{Path(path).name} line {number}: split must be one of {', '.join(LIVE_SPLITS)}")
+        replied = row.get("replied") or None
+        examples.append({
+            "text": row["text"],
+            "replied": replied,
+            "chain": bool(row.get("chain")) and replied is not None,
+            "chain_unknown": False,
+            "label": label,
+            "pair": replied is not None,
+            "split": split,
+            "day": row.get("day"),
+            "earlier": row.get("earlier") or [],
+            "easy": bool(row.get("easy")),
+            "source": f"{Path(path).name}:{number} ({split})",
+        })
+    return examples
+
+
 def prepare(examples):
     usable = []
     for example in examples:
@@ -172,7 +209,7 @@ def prepare(examples):
             continue
         usable.append({
             **example,
-            "input": model_input(text, replied, example["chain"]),
+            "input": model_input(text, replied, example["chain"], [normalize(line) for line in example.get("earlier", ())]),
             "y": 1 if example["label"] == "YES" else 0,
         })
     return usable
@@ -384,11 +421,68 @@ def stratified_folds(examples, folds, seed):
     return buckets
 
 
+def classifier_batches(examples, max_easy, epochs, batch_size, seed):
+    rng = random.Random(seed)
+    hard = [example for example in examples if not example.get("easy")]
+    easy = [example for example in examples if example.get("easy")]
+    batches = []
+    for _ in range(epochs):
+        epoch = hard + (rng.sample(easy, max_easy) if len(easy) > max_easy else easy)
+        rng.shuffle(epoch)
+        batches.extend(epoch[start:start + batch_size] for start in range(0, len(epoch), batch_size))
+    return batches
+
+
+def train_classifier(encoder, tokenizer, examples, args):
+    head = nn.Linear(encoder.body.config.hidden_size, 1).to(DEVICE)
+    scale = nn.Parameter(torch.tensor(20.0, device=DEVICE))
+    batches = classifier_batches(examples, args.max_easy, args.epochs, args.batch_size, args.seed)
+    parameters = [p for p in encoder.parameters() if p.requires_grad] + list(head.parameters()) + [scale]
+    optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=0.01)
+    steps = len(batches)
+    warmup = max(1, steps // 10)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: min(1.0, (step + 1) / warmup) * max(0.0, (steps - step) / steps)
+    )
+    encoder.train()
+    started = time.time()
+    for step, batch in enumerate(batches):
+        input_ids, attention_mask = on_device(tokenizer, [example["input"] for example in batch])
+        target = torch.tensor([float(example["y"]) for example in batch], device=DEVICE)
+        with autocast():
+            embedded = encoder(input_ids, attention_mask)
+        logits = head(embedded.float() * scale).squeeze(-1)
+        loss = F.binary_cross_entropy_with_logits(logits, target)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
+        if step % 50 == 0 or step == steps - 1:
+            print(f"  step {step + 1}/{steps} loss {loss.item():.4f} ({time.time() - started:.0f} s)", flush=True)
+    weight = (head.weight.detach()[0] * scale.detach()).float().cpu().numpy()
+    return weight, float(head.bias.detach()[0])
+
+
+def fine_tune_subset(examples, max_easy, seed):
+    easy = [example for example in examples if example.get("easy")]
+    if len(easy) <= max_easy:
+        return examples
+    keep = set(map(id, random.Random(seed).sample(easy, max_easy)))
+    return [example for example in examples if not example.get("easy") or id(example) in keep]
+
+
 def train_scorer(name, examples, args, directory):
     torch.manual_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(name)
     encoder = Encoder(AutoModel.from_pretrained(name)).to(DEVICE)
-    fine_tune(encoder, tokenizer, examples, args.iterations, args.seed)
+    if args.method == "classifier":
+        encoder.body.get_input_embeddings().weight.requires_grad_(False)
+        weight, bias = train_classifier(encoder, tokenizer, examples, args)
+        scorer = Scorer(encoder, weight, bias)
+        directory.mkdir(parents=True, exist_ok=True)
+        model_path = export(scorer, tokenizer, directory, directory)
+        return model_path, OnnxScorer(model_path, directory / "tokenizer.json")
+    fine_tune(encoder, tokenizer, fine_tune_subset(examples, args.max_easy, args.seed), args.iterations, args.seed)
     features = embed(encoder, tokenizer, [example["input"] for example in examples])
     head = LogisticRegression(max_iter=2000, C=args.c)
     head.fit(features, np.array([example["y"] for example in examples]))
@@ -398,9 +492,15 @@ def train_scorer(name, examples, args, directory):
     return model_path, OnnxScorer(model_path, directory / "tokenizer.json")
 
 
-def run_candidate(name, train_set, held_out, borderline, args, work):
-    print(f"== {name}", flush=True)
-    candidate_dir = work / name.replace("/", "__")
+def scores_of(onnx, examples):
+    return onnx.scores(examples) if examples else np.array([])
+
+
+def labels_of(examples):
+    return np.array([example["y"] for example in examples])
+
+
+def oof_threshold(name, train_set, args, candidate_dir):
     buckets = stratified_folds(train_set, args.folds, args.seed + 1)
     calibration = []
     calibration_scores = []
@@ -413,47 +513,126 @@ def run_candidate(name, train_set, held_out, borderline, args, work):
         calibration_scores.extend(fold_scorer.scores(bucket))
         del fold_scorer
         shutil.rmtree(fold_dir, ignore_errors=True)
-    calibration_scores = np.array(calibration_scores)
-    calibration_labels = np.array([example["y"] for example in calibration])
-    threshold = pick_threshold(calibration_scores, calibration_labels, args.target, args.minimum_replies)
+    return calibration, np.array(calibration_scores)
+
+
+def live_oof(name, train_set, args, candidate_dir):
+    live = [example for example in train_set if example.get("day")]
+    fixed = [example for example in train_set if not example.get("day")]
+    days = sorted({example["day"] for example in live})
+    folds = min(args.folds, len(days))
+    fold_of = {day: index * folds // len(days) for index, day in enumerate(days)}
+    calibration = []
+    calibration_scores = []
+    for fold in range(folds):
+        held = [example for example in live if fold_of[example["day"]] == fold]
+        rest = fixed + [example for example in live if fold_of[example["day"]] != fold]
+        print(f"  day fold {fold + 1}/{folds} ({len(held)} held out)", flush=True)
+        fold_dir = candidate_dir / f"fold{fold + 1}"
+        _, fold_scorer = train_scorer(name, rest, args, fold_dir)
+        calibration.extend(held)
+        calibration_scores.extend(fold_scorer.scores(held))
+        del fold_scorer
+        shutil.rmtree(fold_dir, ignore_errors=True)
+    return calibration, np.array(calibration_scores)
+
+
+def run_candidate(name, train_set, held_out, borderline, live_val, live_test, args, work):
+    print(f"== {name}", flush=True)
+    candidate_dir = work / name.replace("/", "__")
     candidate_dir.mkdir(parents=True, exist_ok=True)
-    (candidate_dir / "oof.json").write_text(json.dumps([
+    if live_val and args.calibrate == "pooled" and any(example.get("day") for example in train_set):
+        oof, oof_scores = live_oof(name, train_set, args, candidate_dir)
+        print("  model", flush=True)
+        model_path, onnx = train_scorer(name, train_set, args, candidate_dir)
+        calibration = oof + live_val
+        calibration_scores = np.concatenate([oof_scores, scores_of(onnx, live_val)])
+        calibration_note = (
+            f"precision target {args.target} on {len(calibration)} live messages "
+            f"(day-grouped out-of-fold train plus val split)"
+        )
+    elif live_val:
+        print("  model", flush=True)
+        model_path, onnx = train_scorer(name, train_set, args, candidate_dir)
+        calibration = live_val
+        calibration_scores = scores_of(onnx, live_val)
+        calibration_note = f"precision target {args.target} on {len(live_val)} live messages (val split)"
+    else:
+        calibration, calibration_scores = oof_threshold(name, train_set, args, candidate_dir)
+        calibration_note = f"{args.folds}-fold out-of-fold scores on the training split"
+        print("  final model", flush=True)
+        model_path, onnx = train_scorer(name, train_set, args, candidate_dir)
+    calibration_labels = labels_of(calibration)
+    threshold = pick_threshold(calibration_scores, calibration_labels, args.target, args.minimum_replies)
+    (candidate_dir / "calibration.json").write_text(json.dumps([
         {"source": example["source"], "label": example["label"], "score": float(score)}
         for example, score in zip(calibration, calibration_scores)
     ], indent=1), encoding="utf-8")
-    print("  final model", flush=True)
-    model_path, onnx = train_scorer(name, train_set, args, candidate_dir)
-    held_scores = onnx.scores(held_out)
-    held_labels = np.array([example["y"] for example in held_out])
+    held_scores = scores_of(onnx, held_out)
+    held_labels = labels_of(held_out)
     precision, recall, replies, correct = precision_recall(held_scores, held_labels, threshold)
     pair_mask = np.array([example["pair"] for example in held_out])
     pair_precision, pair_recall, pair_replies, _ = precision_recall(
         held_scores[pair_mask], held_labels[pair_mask], threshold
     )
-    border_scores = onnx.scores(borderline) if borderline else np.array([])
+    test_scores = scores_of(onnx, live_test)
+    test_labels = labels_of(live_test)
+    live = None
+    if live_test:
+        live_precision, live_recall, live_replies, live_correct = precision_recall(test_scores, test_labels, threshold)
+        live = {
+            "size": len(live_test),
+            "yes": int(np.sum(test_labels == 1)),
+            "precision": live_precision,
+            "recall": live_recall,
+            "replies": live_replies,
+            "correct_replies": live_correct,
+            "wrong": [
+                {"source": example["source"], "label": example["label"], "score": float(score)}
+                for example, score in zip(live_test, test_scores)
+                if score >= threshold and example["y"] == 0
+            ],
+        }
+        (candidate_dir / "test.json").write_text(json.dumps([
+            {"source": example["source"], "label": example["label"], "score": float(score)}
+            for example, score in zip(live_test, test_scores)
+        ], indent=1), encoding="utf-8")
+    border_scores = scores_of(onnx, borderline)
     tradeoff = []
     for target in TRADEOFF_TARGETS:
         level = pick_threshold(calibration_scores, calibration_labels, target, args.minimum_replies)
         level_precision, level_recall, level_replies, _ = precision_recall(held_scores, held_labels, level)
-        tradeoff.append({
+        entry = {
             "target": target,
             "threshold": level,
             "precision": level_precision,
             "recall": level_recall,
             "replies": level_replies,
             "borderline_replied": int(np.sum(border_scores >= level)),
-        })
+        }
+        if live_test:
+            live_level = precision_recall(test_scores, test_labels, level)
+            entry.update({
+                "live_precision": live_level[0],
+                "live_recall": live_level[1],
+                "live_replies": live_level[2],
+            })
+        tradeoff.append(entry)
+    sample = (held_out or live_test)[:50]
     started = time.time()
-    for example in held_out[:50]:
+    for example in sample:
         onnx.score(example["input"])
-    latency = (time.time() - started) / max(1, min(50, len(held_out))) * 1000
+    latency = (time.time() - started) / max(1, len(sample)) * 1000
+    checks = [precision] + ([live["precision"]] if live else [])
     result = {
         "model": name,
         "model_dir": str(candidate_dir),
         "model_sha256": sha256(model_path),
         "threshold": threshold,
-        "precision": precision,
-        "recall": recall,
+        "precision": min(checks),
+        "curated_precision": precision,
+        "recall": live["recall"] if live else recall,
+        "curated_recall": recall,
         "held_out_size": len(held_out),
         "held_out_yes": int(np.sum(held_labels == 1)),
         "held_out_pairs": int(np.sum(pair_mask)),
@@ -462,7 +641,8 @@ def run_candidate(name, train_set, held_out, borderline, args, work):
         "pair_precision": pair_precision,
         "pair_recall": pair_recall,
         "pair_replies": pair_replies,
-        "calibration": f"{args.folds}-fold out-of-fold scores on the training split",
+        "live_test": live,
+        "calibration": calibration_note,
         "calibration_size": len(calibration),
         "fit_size": len(train_set),
         "borderline_total": len(borderline),
@@ -478,11 +658,18 @@ def main():
     parser = argparse.ArgumentParser(description="Train the chat pointer model and run the launch check.")
     parser.add_argument("--examples", required=True, help="path to scan-data/pointer-examples.md")
     parser.add_argument("--export", action="append", default=[], help="JSONL from the examples export route")
+    parser.add_argument("--live", action="append", default=[], help="JSONL of labelled live messages with a train, val or test split")
+    parser.add_argument("--max-easy", type=int, default=4000, help="easy negatives used for fine-tuning; the head sees all of them")
+    parser.add_argument("--method", choices=("setfit", "classifier"), default="classifier")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS))
     parser.add_argument("--iterations", type=int, default=2)
     parser.add_argument("--held-out", type=float, default=0.2)
     parser.add_argument("--folds", type=int, default=5)
-    parser.add_argument("--target", type=float, default=0.97)
+    parser.add_argument("--target", type=float, default=0.99)
+    parser.add_argument("--calibrate", choices=("pooled", "val"), default="pooled", help="pick the threshold on val alone or on val plus day-grouped out-of-fold live train")
     parser.add_argument("--minimum-replies", type=int, default=5)
     parser.add_argument("--c", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -500,9 +687,19 @@ def main():
     borderline = [example for example in examples if example["label"] == "BORDERLINE" and not example["chain_unknown"]]
     labelled = [example for example in examples if example["label"] != "BORDERLINE" and not example["chain_unknown"]]
     train_set, held_out = stratified_split(labelled, args.held_out, args.seed)
+    live = []
+    for path in args.live:
+        live.extend(prepare(parse_live(path)))
+    borderline += [example for example in live if example["label"] == "BORDERLINE" and example["split"] != "train"]
+    live = [example for example in live if example["label"] != "BORDERLINE"]
+    live_val = [example for example in live if example["split"] == "val"]
+    live_test = [example for example in live if example["split"] == "test"]
+    train_set += [example for example in live if example["split"] == "train"]
     print(
         f"examples {len(labelled)} (yes {sum(e['y'] for e in labelled)}, pairs {sum(e['pair'] for e in labelled)}), "
-        f"train {len(train_set)}, held out {len(held_out)}, borderline {len(borderline)}",
+        f"train {len(train_set)}, held out {len(held_out)}, borderline {len(borderline)}, "
+        f"live val {len(live_val)} (yes {sum(e['y'] for e in live_val)}), "
+        f"live test {len(live_test)} (yes {sum(e['y'] for e in live_test)})",
         flush=True,
     )
 
@@ -511,7 +708,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     results = [
-        run_candidate(name.strip(), train_set, held_out, borderline, args, work)
+        run_candidate(name.strip(), train_set, held_out, borderline, live_val, live_test, args, work)
         for name in args.models.split(",")
         if name.strip()
     ]
@@ -529,6 +726,9 @@ def main():
         "threshold": best["threshold"],
         "precision": best["precision"],
         "recall": best["recall"],
+        "curated_precision": best["curated_precision"],
+        "curated_recall": best["curated_recall"],
+        "live_test": best["live_test"],
         "held_out_size": best["held_out_size"],
         "held_out_yes": best["held_out_yes"],
         "held_out_pairs": best["held_out_pairs"],
@@ -542,6 +742,7 @@ def main():
         "min_precision": MIN_PRECISION,
         "passed": passed,
         "max_length": MAX_LENGTH,
+        "template": TEMPLATE,
         "latency_ms": best["latency_ms"],
         "tradeoff": best["tradeoff"],
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

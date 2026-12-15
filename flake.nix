@@ -28,15 +28,6 @@
                 craneLib = (crane.mkLib pkgs).overrideToolchain (_: rust');
                 stdenvSelector =
                     p: if p.stdenv.hostPlatform.isElf then p.stdenvAdapters.useMoldLinker p.stdenv else p.stdenv;
-                modelOut = builtins.getEnv "POINTER_MODEL_OUT";
-                pointerModel =
-                    if modelOut == "" then
-                        null
-                    else
-                        builtins.path {
-                            path = modelOut;
-                            name = "pointer-model";
-                        };
                 ortEnv = {
                     ORT_LIB_PATH = "${lib.getLib pkgs.onnxruntime}/lib";
                     ORT_PREFER_DYNAMIC_LINK = "1";
@@ -55,21 +46,14 @@
                     strictDeps = true;
                     cargoExtraArgs = "--locked";
                     buildInputs = [ pkgs.onnxruntime ];
-                    nativeBuildInputs = [ pkgs.makeWrapper ];
                     stdenv = stdenvSelector;
-                    env = ortEnv // lib.optionalAttrs (pointerModel != null) { POINTER_MODEL_OUT = "${pointerModel}"; };
+                    env = ortEnv;
                 };
                 cargoArtifacts = craneLib.buildDepsOnly commonArgs;
                 modmail = craneLib.buildPackage (
                     commonArgs
                     // {
                         inherit cargoArtifacts;
-                        postInstall = lib.optionalString (pointerModel != null) ''
-                            mkdir -p $out/share/modmail
-                            cp -r ${pointerModel} $out/share/modmail/pointer-model
-                            wrapProgram $out/bin/modmail \
-                                --set-default POINTER_MODEL_DIR $out/share/modmail/pointer-model
-                        '';
                         meta.mainProgram = "modmail";
                     }
                 );

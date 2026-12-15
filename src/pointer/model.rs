@@ -21,8 +21,14 @@ use crate::pointer::template::Template;
 struct Metrics {
 	model_sha256: String,
 	threshold: f32,
-	passed: bool
+	passed: bool,
+	#[serde(default)]
+	min_precision: f64,
+	#[serde(default)]
+	template: Option<serde_json::Value>
 }
+
+const MIN_PRECISION: f64 = 0.98;
 
 pub struct Model {
 	session: Mutex<Session>,
@@ -66,9 +72,16 @@ impl Model {
 				format!("couldn't read {}: {error}", metrics_path.display())
 			})?)
 			.map_err(|error| format!("{} is invalid: {error}", metrics_path.display()))?;
-		if !metrics.passed {
+		if !metrics.passed || metrics.min_precision < MIN_PRECISION {
 			return Err(format!(
 				"{} records a failed launch check. Retrain the model before starting.",
+				metrics_path.display()
+			));
+		}
+		if !metrics.template.as_ref().is_some_and(Template::matches) {
+			return Err(format!(
+				"{} was trained with a different input template than \
+				 pointer-model/template.json. Retrain the model before starting.",
 				metrics_path.display()
 			));
 		}

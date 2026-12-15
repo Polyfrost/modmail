@@ -28,11 +28,18 @@ use crate::{
 };
 
 const CACHE_SIZE: usize = 10_000;
+const HISTORY_SIZE: usize = 50;
 const LOG_KINDS: [&str; 3] = ["Client Log", "Server Log", "Crash Report"];
 
 struct Seen {
 	author_id: Id<UserMarker>,
 	names: Vec<String>
+}
+
+struct Said {
+	author_id: Id<UserMarker>,
+	at_micros: i64,
+	text: String
 }
 
 #[derive(Default)]
@@ -44,7 +51,8 @@ struct Recent {
 pub struct Pointer {
 	model: Arc<Model>,
 	config: RwLock<Option<PointerConfig>>,
-	recent: Mutex<Recent>
+	recent: Mutex<Recent>,
+	history: Mutex<HashMap<Id<ChannelMarker>, VecDeque<Said>>>
 }
 
 struct Author {
@@ -91,6 +99,24 @@ fn display_name(user: &User, nick: Option<&str>) -> String {
 		.to_owned()
 }
 
+fn said(message: &Message) -> Option<(Id<UserMarker>, String, bool)> {
+	if !matches!(message.kind, MessageType::Regular | MessageType::Reply)
+		|| message.webhook_id.is_some()
+	{
+		return None;
+	}
+	if message.author.bot {
+		let uploader = parse_repost(&message.content)?;
+		let text = normalize(&message.content, &[]);
+		return (!text.is_empty()).then_some((uploader, text, true));
+	}
+	if message.content.trim().is_empty() {
+		return None;
+	}
+	let text = normalize(&message.content, &message.attachments);
+	(!text.is_empty()).then_some((message.author.id, text, false))
+}
+
 fn parse_repost(content: &str) -> Option<Id<UserMarker>> {
 	let rest = content.strip_prefix("<@")?;
 	let rest = rest.strip_prefix('!').unwrap_or(rest);
@@ -113,7 +139,8 @@ impl Pointer {
 		Self {
 			model,
 			config: RwLock::new(None),
-			recent: Mutex::new(Recent::default())
+			recent: Mutex::new(Recent::default()),
+			history: Mutex::new(HashMap::new())
 		}
 	}
 
@@ -158,6 +185,39 @@ impl Pointer {
 				recent.entries.remove(&old);
 			}
 		}
+	}
+
+	fn earlier(&self, message: &Message) -> Vec<String> {
+		let template = self.model.template();
+		let at_micros = message.timestamp.as_micros();
+		let window = template.earlier_window_secs.saturating_mul(1_000_000);
+		let said = said(message);
+		let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+		let past = history.entry(message.channel_id).or_default();
+		let mut earlier = Vec::new();
+		if said.as_ref().is_some_and(|(_, _, repost)| !repost) {
+			for entry in past.iter().rev() {
+				if at_micros - entry.at_micros > window
+					|| earlier.len() >= template.earlier_count
+				{
+					break;
+				}
+				if entry.author_id == message.author.id {
+					earlier.push(entry.text.clone());
+				}
+			}
+		}
+		if let Some((author_id, text, _)) = said {
+			past.push_back(Said {
+				author_id,
+				at_micros,
+				text
+			});
+			while past.len() > HISTORY_SIZE {
+				past.pop_front();
+			}
+		}
+		earlier
 	}
 
 	fn cached(
@@ -212,6 +272,7 @@ pub fn on_message(service: &Arc<Service>, message: Message) {
 		return;
 	}
 	pointer.remember(&message);
+	let earlier = pointer.earlier(&message);
 	if !view.everyone_can_view
 		|| config.panel_channel_id.as_deref() == Some(channel.as_str())
 	{
@@ -238,7 +299,13 @@ pub fn on_message(service: &Arc<Service>, message: Message) {
 	if message.content.trim().is_empty() {
 		return;
 	}
-	tokio::spawn(score_message(service.clone(), message, roles, category));
+	tokio::spawn(score_message(
+		service.clone(),
+		message,
+		roles,
+		category,
+		earlier
+	));
 }
 
 async fn chain_flag(service: &Service, message: &Message, replied: &Message) -> bool {
@@ -301,7 +368,8 @@ async fn score_message(
 	service: Arc<Service>,
 	message: Message,
 	roles: Vec<String>,
-	category: Option<Id<ChannelMarker>>
+	category: Option<Id<ChannelMarker>>,
+	earlier: Vec<String>
 ) {
 	let text = normalize(&message.content, &message.attachments);
 	if text.is_empty() {
@@ -312,7 +380,8 @@ async fn score_message(
 	let input = template.input(
 		&text,
 		replied.as_ref().map(|replied| replied.input.as_str()),
-		replied.as_ref().is_some_and(|replied| replied.chain)
+		replied.as_ref().is_some_and(|replied| replied.chain),
+		&earlier
 	);
 	let Some((score, elapsed)) = service.pointer.score(input).await else {
 		return;
