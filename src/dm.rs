@@ -315,6 +315,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 			tracing::warn!(slot, %error, "couldn't relay a button press");
 			Some(BotReply {
 				content: Some(FALLBACK.to_owned()),
+				update: true,
 				..BotReply::default()
 			})
 		}
@@ -322,7 +323,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 	let Some(reply) = reply else {
 		return;
 	};
-	let Some(payload) = reply_body(&reply, false) else {
+	let Some(payload) = reply_body(&reply, reply.ephemeral && !reply.update) else {
 		return;
 	};
 	let Ok(bytes) = serde_json::to_vec(&payload) else {

@@ -196,9 +196,7 @@ fn dispatch(service: &Arc<Service>, text: &str) {
 			let service = service.clone();
 			tokio::spawn(async move { service.pointer.refresh(&service.backend).await });
 		}
-		"Typing" => {
-			tokio::spawn(outbound::typing(service.clone(), item));
-		}
+		"Typing" => outbound::typing(service, item),
 		"DeliverMessage" | "EditMessage" | "DeleteMessage" | "RefreshAttachment"
 		| "PostPanel" => outbound::accept(service, &kind, item),
 		other => tracing::warn!(kind = other, "unknown stream item")

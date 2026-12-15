@@ -4,12 +4,13 @@ use std::{
 		Arc,
 		Mutex,
 		PoisonError,
-		atomic::{AtomicBool, Ordering}
+		atomic::{AtomicBool, AtomicU64, Ordering}
 	},
 	time::{Duration, Instant}
 };
 
 use serde_json::{Value, json};
+use tokio::task::AbortHandle;
 use twilight_model::id::{
 	Id,
 	marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker}
@@ -41,6 +42,8 @@ pub enum Delivery {
 
 type Members = HashMap<Id<UserMarker>, (Option<String>, Instant)>;
 
+pub type TypingKey = (u8, String);
+
 pub struct Service {
 	pub guild_id: Id<GuildMarker>,
 	pub backend: Backend,
@@ -54,7 +57,9 @@ pub struct Service {
 	members: Mutex<Members>,
 	deleted: Mutex<RecentIds<Id<MessageMarker>>>,
 	deliveries: Mutex<HashMap<String, Delivery>>,
-	edits: Mutex<RecentIds<(Id<MessageMarker>, i64)>>
+	edits: Mutex<RecentIds<(Id<MessageMarker>, i64)>>,
+	typing: Mutex<HashMap<TypingKey, (u64, AbortHandle)>>,
+	typing_seq: AtomicU64
 }
 
 struct RecentIds<T> {
@@ -111,7 +116,37 @@ impl Service {
 			members: Mutex::new(HashMap::new()),
 			deleted: Mutex::new(RecentIds::new()),
 			deliveries: Mutex::new(HashMap::new()),
-			edits: Mutex::new(RecentIds::new())
+			edits: Mutex::new(RecentIds::new()),
+			typing: Mutex::new(HashMap::new()),
+			typing_seq: AtomicU64::new(0)
+		}
+	}
+
+	pub fn start_typing(&self, key: TypingKey, task: AbortHandle) {
+		let seq = self.typing_seq.fetch_add(1, Ordering::Relaxed);
+		let mut typing = lock(&self.typing);
+		typing.retain(|_, (_, running)| !running.is_finished());
+		if let Some((_, old)) = typing.insert(key, (seq, task)) {
+			old.abort();
+		}
+	}
+
+	pub fn typing_ticket(&self, key: &TypingKey) -> Option<u64> {
+		lock(&self.typing).get(key).map(|(seq, _)| *seq)
+	}
+
+	pub fn stop_typing(&self, key: &TypingKey, seq: u64) {
+		let mut typing = lock(&self.typing);
+		if typing.get(key).is_some_and(|(current, _)| *current == seq)
+			&& let Some((_, task)) = typing.remove(key)
+		{
+			task.abort();
+		}
+	}
+
+	pub fn stop_all_typing(&self) {
+		for (_, (_, task)) in lock(&self.typing).drain() {
+			task.abort();
 		}
 	}
 
