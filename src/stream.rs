@@ -124,7 +124,7 @@ async fn session(
 	pending: &mut Option<Value>
 ) {
 	let (mut sink, mut source) = socket.split();
-	let mut greeting = service.presence_frames();
+	let mut greeting = vec![service.presence_frame()];
 	if let Some(info) = service.guild.server_info(service.guild_id) {
 		greeting.push(info);
 	}
@@ -157,11 +157,10 @@ async fn session(
 				}
 			}
 			() = inner.status.notified() => {
-				for frame in service.presence_frames() {
-					if sink.send(Message::text(frame.to_string())).await.is_err() {
-						inner.status.notify_one();
-						return;
-					}
+				let frame = service.presence_frame();
+				if sink.send(Message::text(frame.to_string())).await.is_err() {
+					inner.status.notify_one();
+					return;
 				}
 			}
 			() = inner.server.notified() => {

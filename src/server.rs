@@ -225,9 +225,7 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 	if interaction.guild_id != Some(service.guild_id) {
 		return;
 	}
-	let Some(bot) = service.bot(1) else {
-		return;
-	};
+	let bot = &service.bot;
 	let Some(InteractionData::MessageComponent(data)) = interaction.data.as_ref() else {
 		return;
 	};

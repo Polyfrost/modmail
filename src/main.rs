@@ -12,7 +12,7 @@ use tracing_subscriber::{
 use crate::{
 	backend::Backend,
 	config::{Config, args},
-	discord::Bots,
+	discord::Bot,
 	pointer::{Pointer, model::Model},
 	service::Service,
 	stream::Stream
@@ -69,17 +69,17 @@ async fn start(config: Config) -> Result<(), String> {
 		"pointer model loaded"
 	);
 	let backend = Backend::new(&config)?;
-	let bots = Bots::connect(&config.tokens).await?;
+	let bot = Bot::connect(&config.token).await?;
 	let stream = Stream::new();
 	let service = Arc::new(Service::new(
 		config.guild_id,
 		backend,
-		bots,
+		bot,
 		stream.clone(),
 		Pointer::new(Arc::new(model))
 	));
 	stream.spawn(service.clone());
-	gateway::run(service.clone(), &config.tokens).await;
+	gateway::run(service.clone(), &config.token).await;
 	service.stop_all_typing();
 	Ok(())
 }
