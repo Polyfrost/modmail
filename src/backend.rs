@@ -48,7 +48,9 @@ pub struct BotReply {
 	#[serde(default)]
 	pub update: bool,
 	#[serde(default)]
-	pub ephemeral: bool
+	pub ephemeral: bool,
+	#[serde(default)]
+	pub followup: Option<String>
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +93,8 @@ pub struct Interaction {
 	pub dm_channel_id: String,
 	pub discord_message_id: String,
 	pub custom_id: String,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub values: Vec<String>,
 	pub locale: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub guild_joined_at: Option<String>
