@@ -328,6 +328,7 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 	let Some(reply) = reply else {
 		return;
 	};
+	let reply = into_card(reply, interaction.message.as_ref());
 	let Some(payload) = reply_body(&reply, reply.ephemeral && !reply.update) else {
 		return;
 	};
@@ -376,6 +377,68 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		.await
 	{
 		tracing::warn!(error = %SendError::Http(error), "couldn't confirm a button press");
+	}
+}
+
+fn pressed_card(pressed: Option<&Message>) -> Option<Vec<Value>> {
+	let message = pressed.filter(|message| {
+		message
+			.flags
+			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
+	})?;
+	match serde_json::to_value(&message.components).ok()? {
+		Value::Array(components) => Some(components),
+		_ => None
+	}
+}
+
+fn is_row(component: &Value) -> bool {
+	component.get("type").and_then(Value::as_u64) == Some(1)
+}
+
+fn swap_rows(children: &mut Vec<Value>, rows: &[Value]) {
+	let at = children
+		.iter()
+		.position(is_row)
+		.or_else(|| {
+			children
+				.iter()
+				.rposition(|child| child.get("type").and_then(Value::as_u64) == Some(14))
+		})
+		.unwrap_or(children.len());
+	let before = children[..at].iter().filter(|child| !is_row(child)).count();
+	children.retain(|child| !is_row(child));
+	for (offset, row) in rows.iter().enumerate() {
+		children.insert(before + offset, row.clone());
+	}
+}
+
+fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
+	if !reply.update || is_v2(reply.flags) {
+		return reply;
+	}
+	let Some(mut components) = pressed_card(pressed) else {
+		return reply;
+	};
+	let rows: Vec<Value> = reply
+		.components
+		.as_ref()
+		.and_then(Value::as_array)
+		.map(|rows| rows.iter().filter(|row| is_row(row)).cloned().collect())
+		.unwrap_or_default();
+	let container = components
+		.iter_mut()
+		.find(|component| component.get("type").and_then(Value::as_u64) == Some(17))
+		.and_then(|container| container.get_mut("components"))
+		.and_then(Value::as_array_mut);
+	match container {
+		Some(children) => swap_rows(children, &rows),
+		None => swap_rows(&mut components, &rows)
+	}
+	BotReply {
+		components: Some(Value::Array(components)),
+		flags: Some(V2),
+		..reply
 	}
 }
 
