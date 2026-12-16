@@ -50,7 +50,11 @@ pub struct BotReply {
 	#[serde(default)]
 	pub ephemeral: bool,
 	#[serde(default)]
-	pub followup: Option<String>
+	pub followup: Option<String>,
+	#[serde(default)]
+	pub flags: Option<u64>,
+	#[serde(default)]
+	pub followup_components: Option<Value>
 }
 
 #[derive(Debug, Serialize)]

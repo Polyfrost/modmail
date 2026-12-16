@@ -14,6 +14,7 @@ use crate::{
 		classify,
 		edit_json,
 		is_unknown_message,
+		is_v2,
 		nonce_for,
 		parse_id,
 		send_json
@@ -113,18 +114,32 @@ async fn user_channel(bot: &Bot, item: &Value) -> Result<Id<ChannelMarker>, AckE
 	bot.dm_channel(user).await.map_err(|error| error.ack())
 }
 
+fn flags_of(item: &Value) -> Option<u64> { item.get("flags").and_then(Value::as_u64) }
+
 fn message_body(item: &Value, delivery_id: &str) -> Value {
+	let flags = flags_of(item);
+	let v2 = is_v2(flags);
 	let mut body = Map::new();
-	if let Some(content) = text(item, "content").filter(|content| !content.is_empty()) {
+	if !v2
+		&& let Some(content) = text(item, "content").filter(|content| !content.is_empty())
+	{
 		body.insert("content".to_owned(), Value::from(content));
 	}
-	for key in ["components", "embeds"] {
+	let keys: &[&str] = if v2 {
+		&["components"]
+	} else {
+		&["components", "embeds"]
+	};
+	for key in keys {
 		if let Some(value) = item
-			.get(key)
+			.get(*key)
 			.filter(|value| value.as_array().is_some_and(|list| !list.is_empty()))
 		{
-			body.insert(key.to_owned(), value.clone());
+			body.insert((*key).to_owned(), value.clone());
 		}
+	}
+	if let Some(flags) = flags {
+		body.insert("flags".to_owned(), Value::from(flags));
 	}
 	body.insert("nonce".to_owned(), Value::from(nonce_for(delivery_id)));
 	body.insert("enforce_nonce".to_owned(), Value::from(true));
@@ -158,10 +173,15 @@ async fn edit(bot: &Bot, item: &Value) -> Result<Id<MessageMarker>, AckError> {
 		.and_then(parse_id::<MessageMarker>)
 		.ok_or(AckError::UnknownMessage)?;
 	let channel_id = user_channel(bot, item).await?;
-	let mut body = json!({
-		"content": text(item, "content").unwrap_or_default(),
-		"allowed_mentions": { "parse": [] },
-	});
+	let flags = flags_of(item);
+	let mut body = if is_v2(flags) {
+		json!({ "flags": flags, "allowed_mentions": { "parse": [] } })
+	} else {
+		json!({
+			"content": text(item, "content").unwrap_or_default(),
+			"allowed_mentions": { "parse": [] },
+		})
+	};
 	if let (Some(object), Some(components)) = (
 		body.as_object_mut(),
 		item.get("components").filter(|value| value.is_array())

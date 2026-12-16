@@ -22,7 +22,7 @@ use crate::{
 		InboundAttachment,
 		Interaction as InteractionBody
 	},
-	discord::{SendError, avatar_url, parse_id, send_json},
+	discord::{SendError, V2, avatar_url, is_v2, parse_id, send_json},
 	serial::Lane,
 	service::Service
 };
@@ -58,12 +58,29 @@ where
 	}
 }
 
+fn fallback_card() -> Value {
+	json!([{
+		"type": 17,
+		"accent_color": 0x4E5058,
+		"components": [{ "type": 10, "content": FALLBACK }],
+	}])
+}
+
+pub fn fallback_reply() -> BotReply {
+	BotReply {
+		components: Some(fallback_card()),
+		flags: Some(V2),
+		..BotReply::default()
+	}
+}
+
 pub fn reply_body(reply: &BotReply, ephemeral: bool) -> Option<Value> {
 	let mut body = Map::new();
-	if let Some(content) = reply
-		.content
-		.as_deref()
-		.filter(|content| !content.is_empty())
+	if !is_v2(reply.flags)
+		&& let Some(content) = reply
+			.content
+			.as_deref()
+			.filter(|content| !content.is_empty())
 	{
 		body.insert("content".to_owned(), Value::from(content));
 	}
@@ -74,11 +91,12 @@ pub fn reply_body(reply: &BotReply, ephemeral: bool) -> Option<Value> {
 		return None;
 	}
 	body.insert("allowed_mentions".to_owned(), json!({ "parse": [] }));
-	if ephemeral {
-		body.insert(
-			"flags".to_owned(),
-			Value::from(MessageFlags::EPHEMERAL.bits())
-		);
+	if reply.flags.is_some() || ephemeral {
+		let mut flags = reply.flags.unwrap_or(0);
+		if ephemeral {
+			flags |= MessageFlags::EPHEMERAL.bits();
+		}
+		body.insert("flags".to_owned(), Value::from(flags));
 	}
 	Some(Value::Object(body))
 }
@@ -140,7 +158,9 @@ async fn send_fallback(service: &Service, channel_id: Id<ChannelMarker>) {
 	if !service.fallback_once(channel_id) {
 		return;
 	}
-	let body = json!({ "content": FALLBACK, "allowed_mentions": { "parse": [] } });
+	let Some(body) = reply_body(&fallback_reply(), false) else {
+		return;
+	};
 	if let Err(error) = send_json(&service.bot, channel_id, &body).await {
 		tracing::warn!(%error, "couldn't send the fallback reply");
 	}
@@ -302,11 +322,7 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		}
 		Err(error) => {
 			tracing::warn!(%error, "couldn't relay a button press");
-			Some(BotReply {
-				content: Some(FALLBACK.to_owned()),
-				update: true,
-				..BotReply::default()
-			})
+			Some(press_fallback(interaction.message.as_ref()))
 		}
 	};
 	let Some(reply) = reply else {
@@ -335,12 +351,20 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		tracing::warn!(error = %SendError::Http(error), "couldn't answer a button press");
 		return;
 	}
-	let Some(followup) = reply.followup.as_deref().filter(|text| !text.is_empty()) else {
-		return;
-	};
-	let note = BotReply {
-		content: Some(followup.to_owned()),
-		..BotReply::default()
+	let note = if let Some(components) = reply.followup_components {
+		BotReply {
+			components: Some(components),
+			flags: Some(V2),
+			..BotReply::default()
+		}
+	} else {
+		let Some(followup) = reply.followup.filter(|text| !text.is_empty()) else {
+			return;
+		};
+		BotReply {
+			content: Some(followup),
+			..BotReply::default()
+		}
 	};
 	let Some(bytes) = reply_body(&note, true).and_then(|body| serde_json::to_vec(&body).ok())
 	else {
@@ -352,5 +376,29 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		.await
 	{
 		tracing::warn!(error = %SendError::Http(error), "couldn't confirm a button press");
+	}
+}
+
+fn press_fallback(pressed: Option<&Message>) -> BotReply {
+	let v2 = pressed.filter(|message| {
+		message
+			.flags
+			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
+	});
+	let Some(Value::Array(mut components)) =
+		v2.and_then(|message| serde_json::to_value(&message.components).ok())
+	else {
+		return BotReply {
+			content: Some(FALLBACK.to_owned()),
+			update: true,
+			..BotReply::default()
+		};
+	};
+	components.push(json!({ "type": 10, "content": FALLBACK }));
+	BotReply {
+		components: Some(Value::Array(components)),
+		flags: Some(V2),
+		update: true,
+		..BotReply::default()
 	}
 }

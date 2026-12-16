@@ -25,9 +25,9 @@ use twilight_model::{
 };
 
 use crate::{
-	backend::{BotReply, PRESS_TIMEOUT, ServerInteraction},
+	backend::{PRESS_TIMEOUT, ServerInteraction},
 	discord::{SendError, avatar_url, is_unknown_message, parse_id},
-	dm::{FALLBACK, reply_body},
+	dm::{fallback_reply, reply_body},
 	service::Service
 };
 
@@ -286,13 +286,7 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		}
 		Err(error) => {
 			tracing::warn!(%error, "couldn't relay a server button press");
-			(
-				Some(BotReply {
-					content: Some(FALLBACK.to_owned()),
-					..BotReply::default()
-				}),
-				None
-			)
+			(Some(fallback_reply()), None)
 		}
 	};
 	if let Some(target) = delete.as_deref().and_then(parse_id::<MessageMarker>) {

@@ -10,7 +10,7 @@ use twilight_http::{
 	error::{Error as HttpError, ErrorType}
 };
 use twilight_model::{
-	channel::Message,
+	channel::{Message, message::MessageFlags},
 	id::{
 		Id,
 		marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker}
@@ -24,6 +24,10 @@ const ABOUT: &str = concat!(
 	"No reply within a day? Message again.\nHelp articles: ",
 	env!("HELP_URL")
 );
+
+pub const V2: u64 = MessageFlags::IS_COMPONENTS_V2.bits();
+
+pub fn is_v2(flags: Option<u64>) -> bool { flags.is_some_and(|flags| flags & V2 != 0) }
 
 pub struct Bot {
 	pub http: Arc<Client>,
