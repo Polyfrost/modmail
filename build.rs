@@ -16,7 +16,7 @@ fn help_url() -> Result<(), String> {
 	if !url.starts_with("https://") || url.contains(char::is_whitespace) {
 		return Err(
 			"about.json has no help_url. Set it to the help-articles link (https://...) \
-			 before building; each bot's About text ends with it."
+			 before building; the bot's About text ends with it."
 				.to_owned()
 		);
 	}

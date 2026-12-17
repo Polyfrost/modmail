@@ -27,29 +27,13 @@ impl fmt::Debug for Secret {
 #[bpaf(options, version)]
 pub struct Args {
 	#[bpaf(
-		long("discord-token-1"),
-		env("DISCORD_TOKEN_1"),
+		long("discord-token"),
+		env("DISCORD_TOKEN"),
 		argument::<String>("TOKEN"),
 		map(Secret),
 		fallback(Secret::default())
 	)]
-	discord_token_1: Secret,
-	#[bpaf(
-		long("discord-token-2"),
-		env("DISCORD_TOKEN_2"),
-		argument::<String>("TOKEN"),
-		map(Secret),
-		fallback(Secret::default())
-	)]
-	discord_token_2: Secret,
-	#[bpaf(
-		long("discord-token-3"),
-		env("DISCORD_TOKEN_3"),
-		argument::<String>("TOKEN"),
-		map(Secret),
-		fallback(Secret::default())
-	)]
-	discord_token_3: Secret,
+	discord_token: Secret,
 	#[bpaf(
 		long("plus-api-url"),
 		env("PLUS_API_URL"),
@@ -83,7 +67,7 @@ pub struct Args {
 
 #[derive(Clone, Debug)]
 pub struct Config {
-	pub tokens: [Secret; 3],
+	pub token: Secret,
 	pub api_url: Url,
 	pub api_token: Secret,
 	pub guild_id: Id<GuildMarker>,
@@ -92,19 +76,10 @@ pub struct Config {
 
 impl Config {
 	pub fn from_args(args: Args) -> Result<Self, String> {
-		let tokens = [
-			args.discord_token_1,
-			args.discord_token_2,
-			args.discord_token_3
-		];
-		for (index, token) in tokens.iter().enumerate() {
-			if token.expose().trim().is_empty() {
-				let slot = index + 1;
-				return Err(format!(
-					"DISCORD_TOKEN_{slot} is empty. Set the bot token for Polyfrost \
-					 Support {slot} before starting."
-				));
-			}
+		if args.discord_token.expose().trim().is_empty() {
+			return Err("DISCORD_TOKEN is empty. Set the bot token for Polyfrost Support \
+			            before starting."
+				.to_owned());
 		}
 		if args.plus_api_url.trim().is_empty() {
 			return Err(
@@ -133,7 +108,7 @@ impl Config {
 				.to_owned());
 		}
 		Ok(Self {
-			tokens,
+			token: args.discord_token,
 			api_url,
 			api_token: args.plus_api_token,
 			guild_id,

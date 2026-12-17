@@ -278,7 +278,7 @@ pub fn on_message(service: &Arc<Service>, message: Message) {
 	{
 		return;
 	}
-	if message.webhook_id.is_some() || service.bots.is_own(message.author.id) {
+	if message.webhook_id.is_some() || service.bot.is_own(message.author.id) {
 		return;
 	}
 	let category = view.parent_id;
@@ -321,9 +321,7 @@ async fn chain_flag(service: &Service, message: &Message, replied: &Message) -> 
 	{
 		return author == message.author.id;
 	}
-	let Some(bot) = service.bot(1) else {
-		return false;
-	};
+	let bot = &service.bot;
 	let Ok(response) = bot.http.message(replied.channel_id, replied.id).await else {
 		return false;
 	};
@@ -421,9 +419,7 @@ async fn score_repost(
 	let Some(uploader) = parse_repost(&message.content) else {
 		return;
 	};
-	let Some(bot) = service.bot(1) else {
-		return;
-	};
+	let bot = &service.bot;
 	let member: Member = match bot.http.guild_member(service.guild_id, uploader).await {
 		Ok(response) => match response.model().await {
 			Ok(member) => member,
@@ -524,9 +520,7 @@ async fn send_hit(service: &Service, message: &Message, found: Found) {
 		tracing::warn!(message_id = %message.id, "the backend sent an unusable pointer_id");
 		return;
 	}
-	let Some(bot) = service.bot(1) else {
-		return;
-	};
+	let bot = &service.bot;
 	let mut body = json!({
 		"content": reply.content,
 		"message_reference": {

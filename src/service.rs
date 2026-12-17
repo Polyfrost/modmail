@@ -18,7 +18,7 @@ use twilight_model::id::{
 
 use crate::{
 	backend::Backend,
-	discord::{Bot, Bots, SLOTS},
+	discord::Bot,
 	pointer::Pointer,
 	serial::{Lane, Serial},
 	server::GuildState,
@@ -42,23 +42,21 @@ pub enum Delivery {
 
 type Members = HashMap<Id<UserMarker>, (Option<String>, Instant)>;
 
-pub type TypingKey = (u8, String);
-
 pub struct Service {
 	pub guild_id: Id<GuildMarker>,
 	pub backend: Backend,
-	pub bots: Bots,
+	pub bot: Bot,
 	pub stream: Stream,
 	pub serial: Arc<Serial<Lane>>,
 	pub guild: GuildState,
 	pub pointer: Pointer,
-	presence: [AtomicBool; 3],
-	fallback: Mutex<HashSet<(u8, Id<ChannelMarker>)>>,
+	presence: AtomicBool,
+	fallback: Mutex<HashSet<Id<ChannelMarker>>>,
 	members: Mutex<Members>,
 	deleted: Mutex<RecentIds<Id<MessageMarker>>>,
 	deliveries: Mutex<HashMap<String, Delivery>>,
 	edits: Mutex<RecentIds<(Id<MessageMarker>, i64)>>,
-	typing: Mutex<HashMap<TypingKey, (u64, AbortHandle)>>,
+	typing: Mutex<HashMap<String, (u64, AbortHandle)>>,
 	typing_seq: AtomicU64
 }
 
@@ -99,19 +97,19 @@ impl Service {
 	pub fn new(
 		guild_id: Id<GuildMarker>,
 		backend: Backend,
-		bots: Bots,
+		bot: Bot,
 		stream: Stream,
 		pointer: Pointer
 	) -> Self {
 		Self {
 			guild_id,
 			backend,
-			bots,
+			bot,
 			stream,
 			serial: Serial::new(),
 			guild: GuildState::default(),
 			pointer,
-			presence: [const { AtomicBool::new(false) }; 3],
+			presence: AtomicBool::new(false),
 			fallback: Mutex::new(HashSet::new()),
 			members: Mutex::new(HashMap::new()),
 			deleted: Mutex::new(RecentIds::new()),
@@ -122,7 +120,7 @@ impl Service {
 		}
 	}
 
-	pub fn start_typing(&self, key: TypingKey, task: AbortHandle) {
+	pub fn start_typing(&self, key: String, task: AbortHandle) {
 		let seq = self.typing_seq.fetch_add(1, Ordering::Relaxed);
 		let mut typing = lock(&self.typing);
 		typing.retain(|_, (_, running)| !running.is_finished());
@@ -131,11 +129,11 @@ impl Service {
 		}
 	}
 
-	pub fn typing_ticket(&self, key: &TypingKey) -> Option<u64> {
+	pub fn typing_ticket(&self, key: &str) -> Option<u64> {
 		lock(&self.typing).get(key).map(|(seq, _)| *seq)
 	}
 
-	pub fn stop_typing(&self, key: &TypingKey, seq: u64) {
+	pub fn stop_typing(&self, key: &str, seq: u64) {
 		let mut typing = lock(&self.typing);
 		if typing.get(key).is_some_and(|(current, _)| *current == seq)
 			&& let Some((_, task)) = typing.remove(key)
@@ -150,46 +148,33 @@ impl Service {
 		}
 	}
 
-	pub fn bot(&self, slot: u8) -> Option<&Bot> { self.bots.get(slot) }
-
-	pub fn set_presence(&self, slot: u8, connected: bool) {
-		let Some(flag) = self.presence.get(usize::from(slot).saturating_sub(1)) else {
-			return;
-		};
-		if flag.swap(connected, Ordering::SeqCst) != connected {
-			tracing::info!(slot, connected, "bot gateway status changed");
+	pub fn set_presence(&self, connected: bool) {
+		if self.presence.swap(connected, Ordering::SeqCst) != connected {
+			tracing::info!(connected, "bot gateway status changed");
 			self.stream.status_changed();
 		}
 	}
 
-	pub fn presence_frames(&self) -> Vec<Value> {
-		SLOTS
-			.iter()
-			.zip(&self.presence)
-			.map(|(slot, flag)| {
-				json!({
-					"type": "BotStatus",
-					"slot": slot,
-					"connected": flag.load(Ordering::SeqCst),
-				})
-			})
-			.collect()
+	pub fn presence_frame(&self) -> Value {
+		json!({
+			"type": "BotStatus",
+			"connected": self.presence.load(Ordering::SeqCst),
+		})
 	}
 
 	pub fn backend_ok(&self) { lock(&self.fallback).clear(); }
 
-	pub fn fallback_once(&self, slot: u8, channel_id: Id<ChannelMarker>) -> bool {
-		lock(&self.fallback).insert((slot, channel_id))
+	pub fn fallback_once(&self, channel_id: Id<ChannelMarker>) -> bool {
+		lock(&self.fallback).insert(channel_id)
 	}
 
-	pub async fn joined_at(&self, slot: u8, user_id: Id<UserMarker>) -> Option<String> {
+	pub async fn joined_at(&self, user_id: Id<UserMarker>) -> Option<String> {
 		if let Some((joined, at)) = lock(&self.members).get(&user_id)
 			&& at.elapsed() < MEMBER_TTL
 		{
 			return joined.clone();
 		}
-		let bot = self.bot(slot)?;
-		let joined = match bot.http.guild_member(self.guild_id, user_id).await {
+		let joined = match self.bot.http.guild_member(self.guild_id, user_id).await {
 			Ok(response) => match response.model().await {
 				Ok(member) => member.joined_at.map(|at| at.iso_8601().to_string()),
 				Err(_) => return None

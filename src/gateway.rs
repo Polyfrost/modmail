@@ -1,7 +1,6 @@
 use std::{error::Error as _, sync::Arc};
 
 use serde_json::Value;
-use tokio::task::JoinSet;
 use twilight_gateway::{
 	Event,
 	EventTypeFlags,
@@ -16,65 +15,44 @@ use twilight_model::{
 	gateway::payload::incoming::GuildCreate
 };
 
-use crate::{config::Secret, discord::SLOTS, dm, pointer, server, service::Service};
+use crate::{config::Secret, dm, pointer, server, service::Service};
 
-fn intents(slot: u8) -> Intents {
-	if slot == 1 {
-		Intents::DIRECT_MESSAGES
-			| Intents::GUILDS
-			| Intents::GUILD_MESSAGES
-			| Intents::MESSAGE_CONTENT
-	} else {
-		Intents::DIRECT_MESSAGES
-	}
-}
+const INTENTS: Intents = Intents::DIRECT_MESSAGES
+	.union(Intents::GUILDS)
+	.union(Intents::GUILD_MESSAGES)
+	.union(Intents::MESSAGE_CONTENT);
 
-fn wanted(slot: u8) -> EventTypeFlags {
-	let base = EventTypeFlags::READY
-		| EventTypeFlags::RESUMED
-		| EventTypeFlags::MESSAGE_CREATE
-		| EventTypeFlags::MESSAGE_UPDATE
-		| EventTypeFlags::MESSAGE_DELETE
-		| EventTypeFlags::INTERACTION_CREATE;
-	if slot == 1 {
-		base | EventTypeFlags::GUILD_CREATE
-			| EventTypeFlags::GUILD_UPDATE
-			| EventTypeFlags::CHANNEL_CREATE
-			| EventTypeFlags::CHANNEL_UPDATE
-			| EventTypeFlags::CHANNEL_DELETE
-			| EventTypeFlags::ROLE_CREATE
-			| EventTypeFlags::ROLE_UPDATE
-			| EventTypeFlags::ROLE_DELETE
-	} else {
-		base
-	}
-}
+const WANTED: EventTypeFlags = EventTypeFlags::READY
+	.union(EventTypeFlags::RESUMED)
+	.union(EventTypeFlags::MESSAGE_CREATE)
+	.union(EventTypeFlags::MESSAGE_UPDATE)
+	.union(EventTypeFlags::MESSAGE_DELETE)
+	.union(EventTypeFlags::INTERACTION_CREATE)
+	.union(EventTypeFlags::GUILD_CREATE)
+	.union(EventTypeFlags::GUILD_UPDATE)
+	.union(EventTypeFlags::CHANNEL_CREATE)
+	.union(EventTypeFlags::CHANNEL_UPDATE)
+	.union(EventTypeFlags::CHANNEL_DELETE)
+	.union(EventTypeFlags::ROLE_CREATE)
+	.union(EventTypeFlags::ROLE_UPDATE)
+	.union(EventTypeFlags::ROLE_DELETE);
 
-pub async fn run(service: Arc<Service>, tokens: &[Secret; 3]) {
-	let mut shards = JoinSet::new();
-	for (slot, token) in SLOTS.into_iter().zip(tokens) {
-		shards.spawn(shard_loop(service.clone(), slot, token.expose().to_owned()));
-	}
-	while shards.join_next().await.is_some() {}
-}
-
-async fn shard_loop(service: Arc<Service>, slot: u8, token: String) {
-	let mut shard = Shard::new(ShardId::ONE, token, intents(slot));
-	while let Some(item) = shard.next_event(wanted(slot)).await {
+pub async fn run(service: Arc<Service>, token: &Secret) {
+	let mut shard = Shard::new(ShardId::ONE, token.expose().to_owned(), INTENTS);
+	while let Some(item) = shard.next_event(WANTED).await {
 		match item {
-			Ok(event) => handle(&service, slot, event),
-			Err(error) => log_error(slot, &error)
+			Ok(event) => handle(&service, event),
+			Err(error) => log_error(&error)
 		}
 	}
-	service.set_presence(slot, false);
+	service.set_presence(false);
 	tracing::error!(
-		slot,
-		"Polyfrost Support {slot}'s gateway closed for good. Check its token and the \
-		 intents enabled in the Developer Portal."
+		"Polyfrost Support's gateway closed for good. Check its token and the intents \
+		 enabled in the Developer Portal."
 	);
 }
 
-fn log_error(slot: u8, error: &ReceiveMessageError) {
+fn log_error(error: &ReceiveMessageError) {
 	match error.kind() {
 		ReceiveMessageErrorType::Deserializing { event } => {
 			let name = serde_json::from_str::<Value>(event)
@@ -93,54 +71,45 @@ fn log_error(slot: u8, error: &ReceiveMessageError) {
 						source.column()
 					)
 				});
-			tracing::warn!(slot, event = %name, ?parse, "couldn't read a gateway event");
+			tracing::warn!(event = %name, ?parse, "couldn't read a gateway event");
 		}
-		_ => tracing::warn!(slot, error = %error, "gateway error")
+		_ => tracing::warn!(error = %error, "gateway error")
 	}
 }
 
-fn handle(service: &Arc<Service>, slot: u8, event: Event) {
+fn handle(service: &Arc<Service>, event: Event) {
 	match event {
 		Event::Ready(_) => {
-			service.set_presence(slot, true);
-			tokio::spawn(dm::recover(service.clone(), slot));
-			if slot == 1 {
-				let service = service.clone();
-				tokio::spawn(
-					async move { service.pointer.refresh(&service.backend).await }
-				);
-			}
+			service.set_presence(true);
+			tokio::spawn(dm::recover(service.clone()));
+			let service = service.clone();
+			tokio::spawn(async move { service.pointer.refresh(&service.backend).await });
 		}
-		Event::Resumed => service.set_presence(slot, true),
+		Event::Resumed => service.set_presence(true),
 		Event::GatewayClose(frame) => {
-			tracing::warn!(
-				slot,
-				code = frame.as_ref().map(|frame| frame.code),
-				"gateway closed"
-			);
-			service.set_presence(slot, false);
+			tracing::warn!(code = frame.as_ref().map(|frame| frame.code), "gateway closed");
+			service.set_presence(false);
 		}
 		Event::MessageCreate(message) =>
 			if message.guild_id.is_none() {
-				dm::on_message(service, slot, message.message);
-			} else if slot == 1 {
+				dm::on_message(service, message.message);
+			} else {
 				pointer::on_message(service, message.message);
 			},
 		Event::MessageUpdate(message) if message.guild_id.is_none() =>
-			dm::on_update(service, slot, (*message).0),
+			dm::on_update(service, (*message).0),
 		Event::MessageDelete(deleted) if deleted.guild_id.is_none() =>
-			dm::on_delete(service, slot, &deleted),
+			dm::on_delete(service, &deleted),
 		Event::InteractionCreate(interaction)
 			if interaction.kind == InteractionType::MessageComponent =>
 		{
 			if interaction.guild_id.is_none() {
-				tokio::spawn(dm::on_component(service.clone(), slot, (*interaction).0));
-			} else if slot == 1 {
+				tokio::spawn(dm::on_component(service.clone(), (*interaction).0));
+			} else {
 				tokio::spawn(server::on_component(service.clone(), (*interaction).0));
 			}
 		}
-		_ if slot == 1 => guild_event(service, event),
-		_ => {}
+		_ => guild_event(service, event)
 	}
 }
 

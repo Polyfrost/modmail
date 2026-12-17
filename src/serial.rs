@@ -16,8 +16,8 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Lane {
-	Inbound(u8, Id<ChannelMarker>),
-	Outbound(u8, String),
+	Inbound(Id<ChannelMarker>),
+	Outbound(String),
 	Panel
 }
 

@@ -50,7 +50,11 @@ pub struct BotReply {
 	#[serde(default)]
 	pub ephemeral: bool,
 	#[serde(default)]
-	pub followup: Option<String>
+	pub followup: Option<String>,
+	#[serde(default)]
+	pub flags: Option<u64>,
+	#[serde(default)]
+	pub followup_components: Option<Value>
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +69,6 @@ pub struct InboundAttachment {
 
 #[derive(Debug, Serialize)]
 pub struct Inbound {
-	pub slot: u8,
 	pub discord_user_id: String,
 	pub name: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -88,7 +91,6 @@ pub struct InboundResult {
 
 #[derive(Debug, Serialize)]
 pub struct Interaction {
-	pub slot: u8,
 	pub discord_user_id: String,
 	pub dm_channel_id: String,
 	pub discord_message_id: String,
@@ -129,14 +131,12 @@ pub struct ServerInteractionResult {
 
 #[derive(Debug, Serialize)]
 pub struct DiscordEdit {
-	pub slot: u8,
 	pub discord_message_id: String,
 	pub content: String
 }
 
 #[derive(Debug, Serialize)]
 pub struct DiscordDelete {
-	pub slot: u8,
 	pub discord_message_id: String
 }
 
@@ -349,14 +349,11 @@ impl Backend {
 			.map(|_| ())
 	}
 
-	pub async fn open_channels(
-		&self,
-		slot: u8
-	) -> Result<Vec<OpenChannel>, BackendError> {
+	pub async fn open_channels(&self) -> Result<Vec<OpenChannel>, BackendError> {
 		self.call::<(), _>(
 			Method::GET,
 			"/v1/support/bridge/discord/open-channels",
-			&[("slot", slot.to_string())],
+			&[],
 			None,
 			DEFAULT_TIMEOUT
 		)

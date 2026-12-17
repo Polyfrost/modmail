@@ -10,7 +10,7 @@ use twilight_http::{
 	error::{Error as HttpError, ErrorType}
 };
 use twilight_model::{
-	channel::Message,
+	channel::{Message, message::MessageFlags},
 	id::{
 		Id,
 		marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker}
@@ -20,34 +20,20 @@ use twilight_model::{
 
 use crate::config::Secret;
 
-pub const SLOTS: [u8; 3] = [1, 2, 3];
-const HELP_URL: &str = env!("HELP_URL");
+const ABOUT: &str = concat!(
+	"No reply within a day? Message again.\nHelp articles: ",
+	env!("HELP_URL")
+);
 
-fn about(slot: u8) -> String {
-	let others: Vec<String> = SLOTS
-		.iter()
-		.filter(|other| **other != slot)
-		.map(ToString::to_string)
-		.collect();
-	format!(
-		"No reply within a day? Message again.\nAnother problem? Message Polyfrost \
-		 Support {}.\nHelp articles: {HELP_URL}",
-		others.join(" or ")
-	)
-}
+pub const V2: u64 = MessageFlags::IS_COMPONENTS_V2.bits();
+
+pub fn is_v2(flags: Option<u64>) -> bool { flags.is_some_and(|flags| flags & V2 != 0) }
 
 pub struct Bot {
-	pub slot: u8,
 	pub http: Arc<Client>,
 	pub application_id: Id<ApplicationMarker>,
-	pub user_id: Id<UserMarker>
-}
-
-type DmChannels = HashMap<(u8, Id<UserMarker>), Id<ChannelMarker>>;
-
-pub struct Bots {
-	bots: Vec<Bot>,
-	dm_channels: Mutex<DmChannels>
+	pub user_id: Id<UserMarker>,
+	dm_channels: Mutex<HashMap<Id<UserMarker>, Id<ChannelMarker>>>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,87 +112,67 @@ pub fn parse_id<T>(value: &str) -> Option<Id<T>> {
 	value.trim().parse::<u64>().ok().and_then(Id::new_checked)
 }
 
-impl Bots {
-	pub async fn connect(tokens: &[Secret; 3]) -> Result<Self, String> {
-		let mut bots = Vec::with_capacity(3);
-		for (slot, token) in SLOTS.into_iter().zip(tokens) {
-			let http = Arc::new(Client::new(token.expose().to_owned()));
-			let user = http
-				.current_user()
+impl Bot {
+	pub async fn connect(token: &Secret) -> Result<Self, String> {
+		let http = Arc::new(Client::new(token.expose().to_owned()));
+		let user = http
+			.current_user()
+			.await
+			.map_err(|error| login_error(&error))?
+			.model()
+			.await
+			.map_err(|error| format!("Polyfrost Support: {error}"))?;
+		let application = http
+			.current_user_application()
+			.await
+			.map_err(|error| login_error(&error))?
+			.model()
+			.await
+			.map_err(|error| format!("Polyfrost Support: {error}"))?;
+		tracing::info!(bot = %user.id, "bot signed in");
+		if application.description != ABOUT {
+			match http
+				.update_current_user_application()
+				.description(ABOUT)
 				.await
-				.map_err(|error| login_error(slot, &error))?
-				.model()
-				.await
-				.map_err(|error| format!("Polyfrost Support {slot}: {error}"))?;
-			let application = http
-				.current_user_application()
-				.await
-				.map_err(|error| login_error(slot, &error))?
-				.model()
-				.await
-				.map_err(|error| format!("Polyfrost Support {slot}: {error}"))?;
-			tracing::info!(slot, bot = %user.id, "bot signed in");
-			let text = about(slot);
-			if application.description != text {
-				match http
-					.update_current_user_application()
-					.description(&text)
-					.await
-				{
-					Ok(_) => tracing::info!(slot, "updated the bot's About text"),
-					Err(error) => {
-						tracing::warn!(slot, %error, "couldn't update the bot's About text");
-					}
+			{
+				Ok(_) => tracing::info!("updated the bot's About text"),
+				Err(error) => {
+					tracing::warn!(%error, "couldn't update the bot's About text");
 				}
 			}
-			bots.push(Bot {
-				slot,
-				http,
-				application_id: application.id,
-				user_id: user.id
-			});
 		}
 		Ok(Self {
-			bots,
+			http,
+			application_id: application.id,
+			user_id: user.id,
 			dm_channels: Mutex::new(HashMap::new())
 		})
 	}
 
-	pub fn get(&self, slot: u8) -> Option<&Bot> {
-		self.bots.iter().find(|bot| bot.slot == slot)
-	}
+	pub fn is_own(&self, user_id: Id<UserMarker>) -> bool { self.user_id == user_id }
 
-	pub fn is_own(&self, user_id: Id<UserMarker>) -> bool {
-		self.bots.iter().any(|bot| bot.user_id == user_id)
-	}
-
-	pub fn remember_dm(
-		&self,
-		slot: u8,
-		user_id: Id<UserMarker>,
-		channel_id: Id<ChannelMarker>
-	) {
+	pub fn remember_dm(&self, user_id: Id<UserMarker>, channel_id: Id<ChannelMarker>) {
 		self.dm_channels
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.insert((slot, user_id), channel_id);
+			.insert(user_id, channel_id);
 	}
 
 	pub async fn dm_channel(
 		&self,
-		bot: &Bot,
 		user_id: Id<UserMarker>
 	) -> Result<Id<ChannelMarker>, SendError> {
 		let known = self
 			.dm_channels
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.get(&(bot.slot, user_id))
+			.get(&user_id)
 			.copied();
 		if let Some(channel_id) = known {
 			return Ok(channel_id);
 		}
-		let channel = bot
+		let channel = self
 			.http
 			.create_private_channel(user_id)
 			.await
@@ -214,18 +180,17 @@ impl Bots {
 			.model()
 			.await
 			.map_err(|_| SendError::Decode)?;
-		self.remember_dm(bot.slot, user_id, channel.id);
+		self.remember_dm(user_id, channel.id);
 		Ok(channel.id)
 	}
 }
 
-fn login_error(slot: u8, error: &HttpError) -> String {
+fn login_error(error: &HttpError) -> String {
 	match error.kind() {
-		ErrorType::Unauthorized => format!(
-			"DISCORD_TOKEN_{slot} was refused by Discord. Check the token for Polyfrost \
-			 Support {slot}."
-		),
-		_ => format!("couldn't sign in Polyfrost Support {slot}: {error}")
+		ErrorType::Unauthorized => {
+			"DISCORD_TOKEN was refused by Discord. Check the bot token.".to_owned()
+		}
+		_ => format!("couldn't sign in Polyfrost Support: {error}")
 	}
 }
 

@@ -22,7 +22,7 @@ use crate::{
 		InboundAttachment,
 		Interaction as InteractionBody
 	},
-	discord::{Bot, SendError, avatar_url, parse_id, send_json},
+	discord::{SendError, V2, avatar_url, is_v2, parse_id, send_json},
 	serial::Lane,
 	service::Service
 };
@@ -58,12 +58,29 @@ where
 	}
 }
 
+fn fallback_card() -> Value {
+	json!([{
+		"type": 17,
+		"accent_color": 0x4E5058,
+		"components": [{ "type": 10, "content": FALLBACK }],
+	}])
+}
+
+pub fn fallback_reply() -> BotReply {
+	BotReply {
+		components: Some(fallback_card()),
+		flags: Some(V2),
+		..BotReply::default()
+	}
+}
+
 pub fn reply_body(reply: &BotReply, ephemeral: bool) -> Option<Value> {
 	let mut body = Map::new();
-	if let Some(content) = reply
-		.content
-		.as_deref()
-		.filter(|content| !content.is_empty())
+	if !is_v2(reply.flags)
+		&& let Some(content) = reply
+			.content
+			.as_deref()
+			.filter(|content| !content.is_empty())
 	{
 		body.insert("content".to_owned(), Value::from(content));
 	}
@@ -74,34 +91,30 @@ pub fn reply_body(reply: &BotReply, ephemeral: bool) -> Option<Value> {
 		return None;
 	}
 	body.insert("allowed_mentions".to_owned(), json!({ "parse": [] }));
-	if ephemeral {
-		body.insert(
-			"flags".to_owned(),
-			Value::from(MessageFlags::EPHEMERAL.bits())
-		);
+	if reply.flags.is_some() || ephemeral {
+		let mut flags = reply.flags.unwrap_or(0);
+		if ephemeral {
+			flags |= MessageFlags::EPHEMERAL.bits();
+		}
+		body.insert("flags".to_owned(), Value::from(flags));
 	}
 	Some(Value::Object(body))
 }
 
-pub fn on_message(service: &Arc<Service>, slot: u8, message: Message) {
-	if message.author.bot || service.bots.is_own(message.author.id) {
+pub fn on_message(service: &Arc<Service>, message: Message) {
+	if message.author.bot || service.bot.is_own(message.author.id) {
 		return;
 	}
 	service
-		.bots
-		.remember_dm(slot, message.author.id, message.channel_id);
-	let lane = Lane::Inbound(slot, message.channel_id);
-	service
-		.serial
-		.push(lane, relay(service.clone(), slot, message));
+		.bot
+		.remember_dm(message.author.id, message.channel_id);
+	let lane = Lane::Inbound(message.channel_id);
+	service.serial.push(lane, relay(service.clone(), message));
 }
 
-async fn relay(service: Arc<Service>, slot: u8, message: Message) {
-	let Some(bot) = service.bot(slot) else {
-		return;
-	};
+async fn relay(service: Arc<Service>, message: Message) {
+	let bot = &service.bot;
 	let body = Inbound {
-		slot,
 		discord_user_id: message.author.id.to_string(),
 		name: message.author.name.clone(),
 		global_name: message.author.global_name.clone(),
@@ -120,7 +133,7 @@ async fn relay(service: Arc<Service>, slot: u8, message: Message) {
 				content_type: attachment.content_type.clone()
 			})
 			.collect(),
-		guild_joined_at: service.joined_at(slot, message.author.id).await
+		guild_joined_at: service.joined_at(message.author.id).await
 	};
 	match retry(|| service.backend.inbound(&body)).await {
 		Ok(result) => {
@@ -131,28 +144,30 @@ async fn relay(service: Arc<Service>, slot: u8, message: Message) {
 				.and_then(|reply| reply_body(reply, false))
 				&& let Err(error) = send_json(bot, message.channel_id, &body).await
 			{
-				tracing::warn!(slot, message_id = %message.id, %error, "couldn't send the backend's reply");
+				tracing::warn!(message_id = %message.id, %error, "couldn't send the backend's reply");
 			}
 		}
 		Err(error) => {
-			tracing::warn!(slot, message_id = %message.id, %error, "couldn't relay a DM");
-			send_fallback(&service, bot, message.channel_id).await;
+			tracing::warn!(message_id = %message.id, %error, "couldn't relay a DM");
+			send_fallback(&service, message.channel_id).await;
 		}
 	}
 }
 
-async fn send_fallback(service: &Service, bot: &Bot, channel_id: Id<ChannelMarker>) {
-	if !service.fallback_once(bot.slot, channel_id) {
+async fn send_fallback(service: &Service, channel_id: Id<ChannelMarker>) {
+	if !service.fallback_once(channel_id) {
 		return;
 	}
-	let body = json!({ "content": FALLBACK, "allowed_mentions": { "parse": [] } });
-	if let Err(error) = send_json(bot, channel_id, &body).await {
-		tracing::warn!(slot = bot.slot, %error, "couldn't send the fallback reply");
+	let Some(body) = reply_body(&fallback_reply(), false) else {
+		return;
+	};
+	if let Err(error) = send_json(&service.bot, channel_id, &body).await {
+		tracing::warn!(%error, "couldn't send the fallback reply");
 	}
 }
 
-pub fn on_update(service: &Arc<Service>, slot: u8, message: Message) {
-	if message.author.bot || service.bots.is_own(message.author.id) {
+pub fn on_update(service: &Arc<Service>, message: Message) {
+	if message.author.bot || service.bot.is_own(message.author.id) {
 		return;
 	}
 	let Some(edited_at) = message.edited_timestamp else {
@@ -161,11 +176,10 @@ pub fn on_update(service: &Arc<Service>, slot: u8, message: Message) {
 	if !service.first_edit(message.id, edited_at.as_micros()) {
 		return;
 	}
-	let lane = Lane::Inbound(slot, message.channel_id);
+	let lane = Lane::Inbound(message.channel_id);
 	let service_ref = service.clone();
 	service.serial.push(lane, async move {
 		let body = DiscordEdit {
-			slot,
 			discord_message_id: message.id.to_string(),
 			content: message.content.clone()
 		};
@@ -173,44 +187,41 @@ pub fn on_update(service: &Arc<Service>, slot: u8, message: Message) {
 			Ok(()) => service_ref.backend_ok(),
 			Err(error) if error.is_not_found() => {}
 			Err(error) => {
-				tracing::warn!(slot, message_id = %message.id, %error, "couldn't relay an edit");
+				tracing::warn!(message_id = %message.id, %error, "couldn't relay an edit");
 			}
 		}
 	});
 }
 
-pub fn on_delete(service: &Arc<Service>, slot: u8, deleted: &MessageDelete) {
+pub fn on_delete(service: &Arc<Service>, deleted: &MessageDelete) {
 	if service.was_deleted(deleted.id) {
 		return;
 	}
-	let lane = Lane::Inbound(slot, deleted.channel_id);
+	let lane = Lane::Inbound(deleted.channel_id);
 	let message_id = deleted.id;
 	let service_ref = service.clone();
 	service.serial.push(lane, async move {
 		let body = DiscordDelete {
-			slot,
 			discord_message_id: message_id.to_string()
 		};
 		match retry(|| service_ref.backend.delete(&body)).await {
 			Ok(()) => service_ref.backend_ok(),
 			Err(error) if error.is_not_found() => {}
 			Err(error) => {
-				tracing::warn!(slot, %message_id, %error, "couldn't relay a delete");
+				tracing::warn!(%message_id, %error, "couldn't relay a delete");
 			}
 		}
 	});
 }
 
-pub async fn recover(service: Arc<Service>, slot: u8) {
-	let Some(bot) = service.bot(slot) else {
-		return;
-	};
+pub async fn recover(service: Arc<Service>) {
+	let bot = &service.bot;
 	let mut delay = Duration::from_secs(2);
 	let channels = loop {
-		match retry(|| service.backend.open_channels(slot)).await {
+		match retry(|| service.backend.open_channels()).await {
 			Ok(channels) => break channels,
 			Err(error) => {
-				tracing::warn!(slot, %error, "couldn't load DM channels for recovery");
+				tracing::warn!(%error, "couldn't load DM channels for recovery");
 				if delay > Duration::from_secs(120) {
 					return;
 				}
@@ -244,7 +255,7 @@ pub async fn recover(service: Arc<Service>, slot: u8) {
 					Err(_) => break
 				},
 				Err(error) => {
-					tracing::warn!(slot, channel_id = %channel_id, error = %SendError::Http(error), "couldn't fetch missed DMs");
+					tracing::warn!(channel_id = %channel_id, error = %SendError::Http(error), "couldn't fetch missed DMs");
 					break;
 				}
 			};
@@ -259,20 +270,18 @@ pub async fn recover(service: Arc<Service>, slot: u8) {
 					continue;
 				}
 				recovered += 1;
-				on_message(&service, slot, message);
+				on_message(&service, message);
 			}
 			if !full {
 				break;
 			}
 		}
 	}
-	tracing::info!(slot, recovered, "downtime recovery done");
+	tracing::info!(recovered, "downtime recovery done");
 }
 
-pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interaction) {
-	let Some(bot) = service.bot(slot) else {
-		return;
-	};
+pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
+	let bot = &service.bot;
 	let Some(InteractionData::MessageComponent(data)) = interaction.data.as_ref() else {
 		return;
 	};
@@ -288,7 +297,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 		.create_response(interaction.id, &interaction.token, &defer)
 		.await
 	{
-		tracing::warn!(slot, error = %SendError::Http(error), "couldn't defer a button press");
+		tracing::warn!(error = %SendError::Http(error), "couldn't defer a button press");
 		return;
 	}
 	let channel_id = interaction.channel.as_ref().map(|channel| channel.id);
@@ -296,16 +305,15 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 	let (Some(channel_id), Some(message_id)) = (channel_id, message_id) else {
 		return;
 	};
-	service.bots.remember_dm(slot, user.id, channel_id);
+	bot.remember_dm(user.id, channel_id);
 	let body = InteractionBody {
-		slot,
 		discord_user_id: user.id.to_string(),
 		dm_channel_id: channel_id.to_string(),
 		discord_message_id: message_id.to_string(),
 		custom_id: data.custom_id.clone(),
 		values: data.values.clone(),
 		locale: interaction.locale.clone(),
-		guild_joined_at: service.joined_at(slot, user.id).await
+		guild_joined_at: service.joined_at(user.id).await
 	};
 	let reply = match retry(|| service.backend.interaction(&body)).await {
 		Ok(result) => {
@@ -313,17 +321,14 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 			result.reply
 		}
 		Err(error) => {
-			tracing::warn!(slot, %error, "couldn't relay a button press");
-			Some(BotReply {
-				content: Some(FALLBACK.to_owned()),
-				update: true,
-				..BotReply::default()
-			})
+			tracing::warn!(%error, "couldn't relay a button press");
+			Some(press_fallback(interaction.message.as_ref()))
 		}
 	};
 	let Some(reply) = reply else {
 		return;
 	};
+	let reply = into_card(reply, interaction.message.as_ref());
 	let Some(payload) = reply_body(&reply, reply.ephemeral && !reply.update) else {
 		return;
 	};
@@ -344,15 +349,23 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 			.map(|_| ())
 	};
 	if let Err(error) = result {
-		tracing::warn!(slot, error = %SendError::Http(error), "couldn't answer a button press");
+		tracing::warn!(error = %SendError::Http(error), "couldn't answer a button press");
 		return;
 	}
-	let Some(followup) = reply.followup.as_deref().filter(|text| !text.is_empty()) else {
-		return;
-	};
-	let note = BotReply {
-		content: Some(followup.to_owned()),
-		..BotReply::default()
+	let note = if let Some(components) = reply.followup_components {
+		BotReply {
+			components: Some(components),
+			flags: Some(V2),
+			..BotReply::default()
+		}
+	} else {
+		let Some(followup) = reply.followup.filter(|text| !text.is_empty()) else {
+			return;
+		};
+		BotReply {
+			content: Some(followup),
+			..BotReply::default()
+		}
 	};
 	let Some(bytes) = reply_body(&note, true).and_then(|body| serde_json::to_vec(&body).ok())
 	else {
@@ -363,6 +376,92 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 		.payload_json(&bytes)
 		.await
 	{
-		tracing::warn!(slot, error = %SendError::Http(error), "couldn't confirm a button press");
+		tracing::warn!(error = %SendError::Http(error), "couldn't confirm a button press");
+	}
+}
+
+fn pressed_card(pressed: Option<&Message>) -> Option<Vec<Value>> {
+	let message = pressed.filter(|message| {
+		message
+			.flags
+			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
+	})?;
+	match serde_json::to_value(&message.components).ok()? {
+		Value::Array(components) => Some(components),
+		_ => None
+	}
+}
+
+fn is_row(component: &Value) -> bool {
+	component.get("type").and_then(Value::as_u64) == Some(1)
+}
+
+fn swap_rows(children: &mut Vec<Value>, rows: &[Value]) {
+	let at = children
+		.iter()
+		.position(is_row)
+		.or_else(|| {
+			children
+				.iter()
+				.rposition(|child| child.get("type").and_then(Value::as_u64) == Some(14))
+		})
+		.unwrap_or(children.len());
+	let before = children[..at].iter().filter(|child| !is_row(child)).count();
+	children.retain(|child| !is_row(child));
+	for (offset, row) in rows.iter().enumerate() {
+		children.insert(before + offset, row.clone());
+	}
+}
+
+fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
+	if !reply.update || is_v2(reply.flags) {
+		return reply;
+	}
+	let Some(mut components) = pressed_card(pressed) else {
+		return reply;
+	};
+	let rows: Vec<Value> = reply
+		.components
+		.as_ref()
+		.and_then(Value::as_array)
+		.map(|rows| rows.iter().filter(|row| is_row(row)).cloned().collect())
+		.unwrap_or_default();
+	let container = components
+		.iter_mut()
+		.find(|component| component.get("type").and_then(Value::as_u64) == Some(17))
+		.and_then(|container| container.get_mut("components"))
+		.and_then(Value::as_array_mut);
+	match container {
+		Some(children) => swap_rows(children, &rows),
+		None => swap_rows(&mut components, &rows)
+	}
+	BotReply {
+		components: Some(Value::Array(components)),
+		flags: Some(V2),
+		..reply
+	}
+}
+
+fn press_fallback(pressed: Option<&Message>) -> BotReply {
+	let v2 = pressed.filter(|message| {
+		message
+			.flags
+			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
+	});
+	let Some(Value::Array(mut components)) =
+		v2.and_then(|message| serde_json::to_value(&message.components).ok())
+	else {
+		return BotReply {
+			content: Some(FALLBACK.to_owned()),
+			update: true,
+			..BotReply::default()
+		};
+	};
+	components.push(json!({ "type": 10, "content": FALLBACK }));
+	BotReply {
+		components: Some(Value::Array(components)),
+		flags: Some(V2),
+		update: true,
+		..BotReply::default()
 	}
 }

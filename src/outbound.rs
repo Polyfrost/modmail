@@ -14,6 +14,7 @@ use crate::{
 		classify,
 		edit_json,
 		is_unknown_message,
+		is_v2,
 		nonce_for,
 		parse_id,
 		send_json
@@ -27,13 +28,6 @@ const TYPING_CAP: Duration = Duration::from_mins(2);
 
 fn text<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
 	item.get(key).and_then(Value::as_str)
-}
-
-fn slot_of(item: &Value) -> Option<u8> {
-	item.get("slot")
-		.and_then(Value::as_u64)
-		.and_then(|slot| u8::try_from(slot).ok())
-		.filter(|slot| (1..=3).contains(slot))
 }
 
 fn ack_sent(delivery_id: &str, message_id: Id<MessageMarker>) -> Value {
@@ -60,16 +54,12 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 	let lane = match kind {
 		"PostPanel" => Some(Lane::Panel),
 		"RefreshAttachment" => None,
-		_ => match (slot_of(&item), text(&item, "discord_user_id")) {
-			(Some(slot), Some(user)) => Some(Lane::Outbound(slot, user.to_owned())),
-			_ => None
-		}
+		_ => text(&item, "discord_user_id").map(|user| Lane::Outbound(user.to_owned()))
 	};
 	let typing = match (kind, &lane) {
-		("DeliverMessage", Some(Lane::Outbound(slot, user))) => {
-			let key = (*slot, user.clone());
-			service.typing_ticket(&key).map(|seq| (key, seq))
-		}
+		("DeliverMessage", Some(Lane::Outbound(user))) => service
+			.typing_ticket(user)
+			.map(|seq| (user.clone(), seq)),
 		_ => None
 	};
 	let kind = kind.to_owned();
@@ -99,13 +89,10 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 }
 
 async fn handle(service: &Service, kind: &str, delivery_id: &str, item: &Value) -> Value {
-	let Some(bot) = slot_of(item).and_then(|slot| service.bot(slot)) else {
-		tracing::warn!(kind, delivery_id, "stream item names no known slot");
-		return ack_error(delivery_id, AckError::BotUnavailable);
-	};
+	let bot = &service.bot;
 	let result = match kind {
-		"DeliverMessage" => deliver(service, bot, delivery_id, item).await,
-		"EditMessage" => edit(service, bot, item).await,
+		"DeliverMessage" => deliver(bot, delivery_id, item).await,
+		"EditMessage" => edit(bot, item).await,
 		"DeleteMessage" => delete(service, bot, item).await,
 		"RefreshAttachment" => return refresh(bot, delivery_id, item).await,
 		"PostPanel" => panel(bot, delivery_id, item).await,
@@ -114,45 +101,45 @@ async fn handle(service: &Service, kind: &str, delivery_id: &str, item: &Value) 
 	match result {
 		Ok(message_id) => ack_sent(delivery_id, message_id),
 		Err(error) => {
-			tracing::warn!(
-				kind,
-				delivery_id,
-				slot = bot.slot,
-				error = error.as_str(),
-				"delivery failed"
-			);
+			tracing::warn!(kind, delivery_id, error = error.as_str(), "delivery failed");
 			ack_error(delivery_id, error)
 		}
 	}
 }
 
-async fn user_channel(
-	service: &Service,
-	bot: &Bot,
-	item: &Value
-) -> Result<Id<ChannelMarker>, AckError> {
+async fn user_channel(bot: &Bot, item: &Value) -> Result<Id<ChannelMarker>, AckError> {
 	let user: Id<UserMarker> = text(item, "discord_user_id")
 		.and_then(parse_id)
 		.ok_or(AckError::CannotDm)?;
-	service
-		.bots
-		.dm_channel(bot, user)
-		.await
-		.map_err(|error| error.ack())
+	bot.dm_channel(user).await.map_err(|error| error.ack())
 }
 
+fn flags_of(item: &Value) -> Option<u64> { item.get("flags").and_then(Value::as_u64) }
+
 fn message_body(item: &Value, delivery_id: &str) -> Value {
+	let flags = flags_of(item);
+	let v2 = is_v2(flags);
 	let mut body = Map::new();
-	if let Some(content) = text(item, "content").filter(|content| !content.is_empty()) {
+	if !v2
+		&& let Some(content) = text(item, "content").filter(|content| !content.is_empty())
+	{
 		body.insert("content".to_owned(), Value::from(content));
 	}
-	for key in ["components", "embeds"] {
+	let keys: &[&str] = if v2 {
+		&["components"]
+	} else {
+		&["components", "embeds"]
+	};
+	for key in keys {
 		if let Some(value) = item
-			.get(key)
+			.get(*key)
 			.filter(|value| value.as_array().is_some_and(|list| !list.is_empty()))
 		{
-			body.insert(key.to_owned(), value.clone());
+			body.insert((*key).to_owned(), value.clone());
 		}
+	}
+	if let Some(flags) = flags {
+		body.insert("flags".to_owned(), Value::from(flags));
 	}
 	body.insert("nonce".to_owned(), Value::from(nonce_for(delivery_id)));
 	body.insert("enforce_nonce".to_owned(), Value::from(true));
@@ -161,12 +148,11 @@ fn message_body(item: &Value, delivery_id: &str) -> Value {
 }
 
 async fn deliver(
-	service: &Service,
 	bot: &Bot,
 	delivery_id: &str,
 	item: &Value
 ) -> Result<Id<MessageMarker>, AckError> {
-	let channel_id = user_channel(service, bot, item).await?;
+	let channel_id = user_channel(bot, item).await?;
 	let mut body = message_body(item, delivery_id);
 	if let Some(reply_to) = text(item, "reply_to").and_then(parse_id::<MessageMarker>)
 		&& let Some(object) = body.as_object_mut()
@@ -182,19 +168,20 @@ async fn deliver(
 		.map_err(|error| error.ack())
 }
 
-async fn edit(
-	service: &Service,
-	bot: &Bot,
-	item: &Value
-) -> Result<Id<MessageMarker>, AckError> {
+async fn edit(bot: &Bot, item: &Value) -> Result<Id<MessageMarker>, AckError> {
 	let message_id = text(item, "discord_message_id")
 		.and_then(parse_id::<MessageMarker>)
 		.ok_or(AckError::UnknownMessage)?;
-	let channel_id = user_channel(service, bot, item).await?;
-	let mut body = json!({
-		"content": text(item, "content").unwrap_or_default(),
-		"allowed_mentions": { "parse": [] },
-	});
+	let channel_id = user_channel(bot, item).await?;
+	let flags = flags_of(item);
+	let mut body = if is_v2(flags) {
+		json!({ "flags": flags, "allowed_mentions": { "parse": [] } })
+	} else {
+		json!({
+			"content": text(item, "content").unwrap_or_default(),
+			"allowed_mentions": { "parse": [] },
+		})
+	};
 	if let (Some(object), Some(components)) = (
 		body.as_object_mut(),
 		item.get("components").filter(|value| value.is_array())
@@ -215,7 +202,7 @@ async fn delete(
 	let message_id = text(item, "discord_message_id")
 		.and_then(parse_id::<MessageMarker>)
 		.ok_or(AckError::UnknownMessage)?;
-	let channel_id = user_channel(service, bot, item).await?;
+	let channel_id = user_channel(bot, item).await?;
 	service.mark_deleted(message_id);
 	match bot.http.delete_message(channel_id, message_id).await {
 		Ok(_) => Ok(message_id),
@@ -271,9 +258,6 @@ async fn panel(
 }
 
 async fn remove_old_panel(service: &Service, item: &Value, posted: Id<MessageMarker>) {
-	let Some(bot) = service.bot(1) else {
-		return;
-	};
 	let Some(replaces) = item.get("replaces").filter(|value| value.is_object()) else {
 		return;
 	};
@@ -288,7 +272,7 @@ async fn remove_old_panel(service: &Service, item: &Value, posted: Id<MessageMar
 		return;
 	}
 	service.mark_deleted(old_message);
-	match bot.http.delete_message(old_channel, old_message).await {
+	match service.bot.http.delete_message(old_channel, old_message).await {
 		Ok(_) => {}
 		Err(error) if is_unknown_message(&error) => {}
 		Err(error) => {
@@ -298,28 +282,24 @@ async fn remove_old_panel(service: &Service, item: &Value, posted: Id<MessageMar
 }
 
 pub fn typing(service: &Arc<Service>, item: Value) {
-	let (Some(slot), Some(user)) = (slot_of(&item), text(&item, "discord_user_id"))
-	else {
+	let Some(key) = text(&item, "discord_user_id").map(str::to_owned) else {
 		return;
 	};
-	let key = (slot, user.to_owned());
 	let task = tokio::spawn(keep_typing(service.clone(), item));
 	service.start_typing(key, task.abort_handle());
 }
 
 async fn keep_typing(service: Arc<Service>, item: Value) {
-	let Some(bot) = slot_of(&item).and_then(|slot| service.bot(slot)) else {
-		return;
-	};
+	let bot = &service.bot;
 	let _ = tokio::time::timeout(TYPING_CAP, async {
-		let Ok(channel_id) = user_channel(&service, bot, &item).await else {
+		let Ok(channel_id) = user_channel(bot, &item).await else {
 			return;
 		};
 		let mut every = tokio::time::interval(TYPING_EVERY);
 		loop {
 			every.tick().await;
 			if let Err(error) = bot.http.create_typing_trigger(channel_id).await {
-				tracing::debug!(slot = bot.slot, error = %SendError::Http(error), "typing indicator failed");
+				tracing::debug!(error = %SendError::Http(error), "typing indicator failed");
 				return;
 			}
 		}
