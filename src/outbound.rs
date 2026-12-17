@@ -1,9 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::{Map, Value, json};
-use twilight_model::id::{
-	Id,
-	marker::{ChannelMarker, MessageMarker, UserMarker}
+use twilight_model::{
+	http::attachment::Attachment,
+	id::{
+		Id,
+		marker::{ChannelMarker, MessageMarker, UserMarker}
+	}
 };
 
 use crate::{
@@ -17,6 +20,7 @@ use crate::{
 		is_v2,
 		nonce_for,
 		parse_id,
+		send_files,
 		send_json
 	},
 	serial::Lane,
@@ -25,6 +29,8 @@ use crate::{
 
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 const TYPING_CAP: Duration = Duration::from_mins(2);
+const MAX_FILES: usize = 4;
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 fn text<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
 	item.get(key).and_then(Value::as_str)
@@ -91,7 +97,7 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 async fn handle(service: &Service, kind: &str, delivery_id: &str, item: &Value) -> Value {
 	let bot = &service.bot;
 	let result = match kind {
-		"DeliverMessage" => deliver(bot, delivery_id, item).await,
+		"DeliverMessage" => deliver(service, delivery_id, item).await,
 		"EditMessage" => edit(bot, item).await,
 		"DeleteMessage" => delete(service, bot, item).await,
 		"RefreshAttachment" => return refresh(bot, delivery_id, item).await,
@@ -147,13 +153,46 @@ fn message_body(item: &Value, delivery_id: &str) -> Value {
 	Value::Object(body)
 }
 
+async fn files_of(service: &Service, item: &Value) -> Result<Vec<Attachment>, AckError> {
+	let Some(listed) = item.get("files").and_then(Value::as_array) else {
+		return Ok(Vec::new());
+	};
+	let mut files = Vec::new();
+	for (id, file) in (0u64..).zip(listed.iter().take(MAX_FILES)) {
+		let (Some(name), Some(url)) = (text(file, "filename"), text(file, "url")) else {
+			return Err(AckError::Transient);
+		};
+		let bytes = service
+			.backend
+			.fetch_file(url, MAX_FILE_BYTES)
+			.await
+			.map_err(|error| {
+				tracing::warn!(%error, "couldn't fetch a file to send");
+				AckError::Transient
+			})?;
+		files.push(Attachment::from_bytes(name.to_owned(), bytes, id));
+	}
+	Ok(files)
+}
+
 async fn deliver(
-	bot: &Bot,
+	service: &Service,
 	delivery_id: &str,
 	item: &Value
 ) -> Result<Id<MessageMarker>, AckError> {
+	let bot = &service.bot;
 	let channel_id = user_channel(bot, item).await?;
+	let files = files_of(service, item).await?;
 	let mut body = message_body(item, delivery_id);
+	if !files.is_empty()
+		&& let Some(object) = body.as_object_mut()
+	{
+		let listed: Vec<Value> = files
+			.iter()
+			.map(|file| json!({ "id": file.id, "filename": file.filename }))
+			.collect();
+		object.insert("attachments".to_owned(), Value::from(listed));
+	}
 	if let Some(reply_to) = text(item, "reply_to").and_then(parse_id::<MessageMarker>)
 		&& let Some(object) = body.as_object_mut()
 	{
@@ -162,7 +201,7 @@ async fn deliver(
 			json!({ "message_id": reply_to.to_string(), "fail_if_not_exists": false })
 		);
 	}
-	send_json(bot, channel_id, &body)
+	send_files(bot, channel_id, &body, &files)
 		.await
 		.map(|message| message.id)
 		.map_err(|error| error.ack())
