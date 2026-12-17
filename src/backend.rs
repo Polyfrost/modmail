@@ -9,6 +9,7 @@ use crate::config::{Config, Secret};
 const TOKEN_HEADER: &str = "X-Api-Token";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PRESS_TIMEOUT: Duration = Duration::from_secs(20);
+const FILE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum BackendError {
@@ -239,6 +240,36 @@ impl Backend {
 	}
 
 	pub fn token(&self) -> &Secret { &self.token }
+
+	pub async fn fetch_file(
+		&self,
+		url: &str,
+		cap: usize
+	) -> Result<Vec<u8>, BackendError> {
+		let mut response = self
+			.http
+			.get(url)
+			.timeout(FILE_TIMEOUT)
+			.send()
+			.await
+			.map_err(|error| BackendError::Transport(error.without_url()))?;
+		let status = response.status();
+		if !status.is_success() {
+			return Err(BackendError::Status(status, None));
+		}
+		let mut bytes = Vec::new();
+		while let Some(chunk) = response
+			.chunk()
+			.await
+			.map_err(|error| BackendError::Transport(error.without_url()))?
+		{
+			if bytes.len() + chunk.len() > cap {
+				return Err(BackendError::Decode("the file is too big".to_owned()));
+			}
+			bytes.extend_from_slice(&chunk);
+		}
+		Ok(bytes)
+	}
 
 	pub fn url(&self, path: &str) -> Result<Url, BackendError> {
 		let base = self.base.as_str().trim_end_matches('/');

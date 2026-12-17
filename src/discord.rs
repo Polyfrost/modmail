@@ -11,6 +11,7 @@ use twilight_http::{
 };
 use twilight_model::{
 	channel::{Message, message::MessageFlags},
+	http::attachment::Attachment,
 	id::{
 		Id,
 		marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker}
@@ -199,11 +200,21 @@ pub async fn send_json(
 	channel_id: Id<ChannelMarker>,
 	body: &Value
 ) -> Result<Message, SendError> {
+	send_files(bot, channel_id, body, &[]).await
+}
+
+pub async fn send_files(
+	bot: &Bot,
+	channel_id: Id<ChannelMarker>,
+	body: &Value,
+	files: &[Attachment]
+) -> Result<Message, SendError> {
 	let bytes = serde_json::to_vec(body).map_err(|_| SendError::Encode)?;
 	let message = bot
 		.http
 		.create_message(channel_id)
 		.payload_json(&bytes)
+		.attachments(files)
 		.await
 		.map_err(SendError::Http)?
 		.model()
