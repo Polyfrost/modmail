@@ -191,10 +191,16 @@ async fn edit(
 		.and_then(parse_id::<MessageMarker>)
 		.ok_or(AckError::UnknownMessage)?;
 	let channel_id = user_channel(service, bot, item).await?;
-	let body = json!({
+	let mut body = json!({
 		"content": text(item, "content").unwrap_or_default(),
 		"allowed_mentions": { "parse": [] },
 	});
+	if let (Some(object), Some(components)) = (
+		body.as_object_mut(),
+		item.get("components").filter(|value| value.is_array())
+	) {
+		object.insert("components".to_owned(), components.clone());
+	}
 	edit_json(bot, channel_id, message_id, &body)
 		.await
 		.map(|()| message_id)

@@ -303,6 +303,7 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 		dm_channel_id: channel_id.to_string(),
 		discord_message_id: message_id.to_string(),
 		custom_id: data.custom_id.clone(),
+		values: data.values.clone(),
 		locale: interaction.locale.clone(),
 		guild_joined_at: service.joined_at(slot, user.id).await
 	};
@@ -344,5 +345,24 @@ pub async fn on_component(service: Arc<Service>, slot: u8, interaction: Interact
 	};
 	if let Err(error) = result {
 		tracing::warn!(slot, error = %SendError::Http(error), "couldn't answer a button press");
+		return;
+	}
+	let Some(followup) = reply.followup.as_deref().filter(|text| !text.is_empty()) else {
+		return;
+	};
+	let note = BotReply {
+		content: Some(followup.to_owned()),
+		..BotReply::default()
+	};
+	let Some(bytes) = reply_body(&note, true).and_then(|body| serde_json::to_vec(&body).ok())
+	else {
+		return;
+	};
+	if let Err(error) = client
+		.create_followup(&interaction.token)
+		.payload_json(&bytes)
+		.await
+	{
+		tracing::warn!(slot, error = %SendError::Http(error), "couldn't confirm a button press");
 	}
 }
