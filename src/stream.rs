@@ -196,6 +196,7 @@ fn dispatch(service: &Arc<Service>, text: &str) {
 			tokio::spawn(async move { service.pointer.refresh(&service.backend).await });
 		}
 		"Typing" => outbound::typing(service, item),
+		"TypingStopped" => outbound::typing_stopped(service, &item),
 		"DeliverMessage" | "EditMessage" | "DeleteMessage" | "RefreshAttachment"
 		| "PostPanel" => outbound::accept(service, &kind, item),
 		other => tracing::warn!(kind = other, "unknown stream item")

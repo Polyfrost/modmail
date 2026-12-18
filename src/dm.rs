@@ -22,7 +22,7 @@ use crate::{
 		InboundAttachment,
 		Interaction as InteractionBody
 	},
-	discord::{SendError, V2, avatar_url, is_v2, parse_id, send_json},
+	discord::{NEW_COMMAND, SendError, V2, avatar_url, is_v2, parse_id, send_json},
 	serial::Lane,
 	service::Service
 };
@@ -30,6 +30,8 @@ use crate::{
 pub const FALLBACK: &str = "Support is having trouble right now. Wait a few minutes, \
                             then send your message again.";
 const ATTEMPTS: u32 = 3;
+/// The backend's id for its New ticket button.
+const NEW_TICKET_ID: &str = "newticket";
 
 pub async fn retry<T, F, Fut>(mut call: F) -> Result<T, BackendError>
 where
@@ -58,18 +60,9 @@ where
 	}
 }
 
-fn fallback_card() -> Value {
-	json!([{
-		"type": 17,
-		"accent_color": 0x4E5058,
-		"components": [{ "type": 10, "content": FALLBACK }],
-	}])
-}
-
 pub fn fallback_reply() -> BotReply {
 	BotReply {
-		components: Some(fallback_card()),
-		flags: Some(V2),
+		content: Some(FALLBACK.to_owned()),
 		..BotReply::default()
 	}
 }
@@ -278,6 +271,66 @@ pub async fn recover(service: Arc<Service>) {
 		}
 	}
 	tracing::info!(recovered, "downtime recovery done");
+}
+
+pub async fn on_command(service: Arc<Service>, interaction: Interaction) {
+	let bot = &service.bot;
+	let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref()
+	else {
+		return;
+	};
+	let (Some(user), Some(channel)) =
+		(interaction.user.as_ref(), interaction.channel.as_ref())
+	else {
+		return;
+	};
+	if data.name != NEW_COMMAND {
+		return;
+	}
+	let client = bot.http.interaction(bot.application_id);
+	let defer = InteractionResponse {
+		kind: InteractionResponseType::DeferredChannelMessageWithSource,
+		data: None
+	};
+	if let Err(error) = client
+		.create_response(interaction.id, &interaction.token, &defer)
+		.await
+	{
+		tracing::warn!(error = %SendError::Http(error), "couldn't defer a command");
+		return;
+	}
+	bot.remember_dm(user.id, channel.id);
+	let body = InteractionBody {
+		discord_user_id: user.id.to_string(),
+		dm_channel_id: channel.id.to_string(),
+		discord_message_id: interaction.id.to_string(),
+		custom_id: NEW_TICKET_ID.to_owned(),
+		values: Vec::new(),
+		locale: interaction.locale.clone(),
+		guild_joined_at: service.joined_at(user.id).await
+	};
+	let reply = match retry(|| service.backend.interaction(&body)).await {
+		Ok(result) => {
+			service.backend_ok();
+			result.reply
+		}
+		Err(error) => {
+			tracing::warn!(%error, "couldn't relay a command");
+			None
+		}
+	};
+	let Some(bytes) = reply_body(&reply.unwrap_or_else(fallback_reply), false)
+		.and_then(|body| serde_json::to_vec(&body).ok())
+	else {
+		return;
+	};
+	if let Err(error) = client
+		.update_response(&interaction.token)
+		.payload_json(&bytes)
+		.await
+	{
+		tracing::warn!(error = %SendError::Http(error), "couldn't answer a command");
+	}
 }
 
 pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
