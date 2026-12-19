@@ -8,7 +8,7 @@ use twilight_model::{
 	http::interaction::{InteractionResponse, InteractionResponseType},
 	id::{
 		Id,
-		marker::{ChannelMarker, MessageMarker}
+		marker::{ChannelMarker, InteractionMarker, MessageMarker}
 	}
 };
 
@@ -273,32 +273,42 @@ pub async fn recover(service: Arc<Service>) {
 	tracing::info!(recovered, "downtime recovery done");
 }
 
-pub async fn on_command(service: Arc<Service>, interaction: Interaction) {
-	let bot = &service.bot;
+/// Waits behind the messages sent before it, or the last of them would land in
+/// the new ticket.
+pub fn on_command(service: &Arc<Service>, interaction: Interaction) {
 	let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref()
-	else {
-		return;
-	};
-	let (Some(user), Some(channel)) =
-		(interaction.user.as_ref(), interaction.channel.as_ref())
 	else {
 		return;
 	};
 	if data.name != NEW_COMMAND {
 		return;
 	}
-	let client = bot.http.interaction(bot.application_id);
-	let defer = InteractionResponse {
-		kind: InteractionResponseType::DeferredChannelMessageWithSource,
-		data: None
-	};
-	if let Err(error) = client
-		.create_response(interaction.id, &interaction.token, &defer)
-		.await
-	{
-		tracing::warn!(error = %SendError::Http(error), "couldn't defer a command");
+	let Some(channel_id) = interaction.channel.as_ref().map(|channel| channel.id) else {
 		return;
-	}
+	};
+	let deferred = tokio::spawn(defer_command(
+		service.clone(),
+		interaction.id,
+		interaction.token.clone()
+	));
+	let job = {
+		let service = service.clone();
+		async move {
+			if deferred.await.unwrap_or(false) {
+				new_ticket(service, interaction).await;
+			}
+		}
+	};
+	service.serial.push(Lane::Inbound(channel_id), job);
+}
+
+async fn new_ticket(service: Arc<Service>, interaction: Interaction) {
+	let bot = &service.bot;
+	let (Some(user), Some(channel)) =
+		(interaction.user.as_ref(), interaction.channel.as_ref())
+	else {
+		return;
+	};
 	bot.remember_dm(user.id, channel.id);
 	let body = InteractionBody {
 		discord_user_id: user.id.to_string(),
@@ -324,13 +334,33 @@ pub async fn on_command(service: Arc<Service>, interaction: Interaction) {
 	else {
 		return;
 	};
-	if let Err(error) = client
+	if let Err(error) = bot
+		.http
+		.interaction(bot.application_id)
 		.update_response(&interaction.token)
 		.payload_json(&bytes)
 		.await
 	{
 		tracing::warn!(error = %SendError::Http(error), "couldn't answer a command");
 	}
+}
+
+async fn defer_command(
+	service: Arc<Service>,
+	id: Id<InteractionMarker>,
+	token: String
+) -> bool {
+	let bot = &service.bot;
+	let client = bot.http.interaction(bot.application_id);
+	let defer = InteractionResponse {
+		kind: InteractionResponseType::DeferredChannelMessageWithSource,
+		data: None
+	};
+	if let Err(error) = client.create_response(id, &token, &defer).await {
+		tracing::warn!(error = %SendError::Http(error), "couldn't defer a command");
+		return false;
+	}
+	true
 }
 
 pub async fn on_component(service: Arc<Service>, interaction: Interaction) {

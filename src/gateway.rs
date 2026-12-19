@@ -113,7 +113,7 @@ fn handle(service: &Arc<Service>, event: Event) {
 			if interaction.kind == InteractionType::ApplicationCommand
 				&& interaction.guild_id.is_none() =>
 		{
-			tokio::spawn(dm::on_command(service.clone(), (*interaction).0));
+			dm::on_command(service, (*interaction).0);
 		}
 		_ => guild_event(service, event)
 	}
