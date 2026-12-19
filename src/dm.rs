@@ -479,15 +479,21 @@ fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
 		.and_then(Value::as_array)
 		.map(|rows| rows.iter().filter(|row| is_row(row)).cloned().collect())
 		.unwrap_or_default();
-	let container = components
-		.iter_mut()
-		.find(|component| component.get("type").and_then(Value::as_u64) == Some(17))
-		.and_then(|container| container.get_mut("components"))
-		.and_then(Value::as_array_mut);
-	match container {
-		Some(children) => swap_rows(children, &rows),
-		None => swap_rows(&mut components, &rows)
+	let container = components.iter().position(|component| {
+		component.get("type").and_then(Value::as_u64) == Some(17)
+			&& component.get("components").is_some_and(Value::is_array)
+	});
+	let children = match container {
+		Some(at) => components[at]["components"].as_array_mut(),
+		None => Some(&mut components)
+	};
+	let Some(children) = children else {
+		return reply;
+	};
+	if let Some(content) = reply.content.as_deref().filter(|text| !text.is_empty()) {
+		*children = vec![json!({ "type": 10, "content": content })];
 	}
+	swap_rows(children, &rows);
 	BotReply {
 		components: Some(Value::Array(components)),
 		flags: Some(V2),
@@ -506,7 +512,7 @@ fn press_fallback(pressed: Option<&Message>) -> BotReply {
 	else {
 		return BotReply {
 			content: Some(FALLBACK.to_owned()),
-			update: true,
+			ephemeral: true,
 			..BotReply::default()
 		};
 	};
