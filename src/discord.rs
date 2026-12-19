@@ -10,6 +10,7 @@ use twilight_http::{
 	error::{Error as HttpError, ErrorType}
 };
 use twilight_model::{
+	application::{command::CommandType, interaction::InteractionContextType},
 	channel::{Message, message::MessageFlags},
 	http::attachment::Attachment,
 	id::{
@@ -18,6 +19,7 @@ use twilight_model::{
 	},
 	user::User
 };
+use twilight_util::builder::command::CommandBuilder;
 
 use crate::config::Secret;
 
@@ -25,6 +27,8 @@ const ABOUT: &str = concat!(
 	"No reply within a day? Message again.\nHelp articles: ",
 	env!("HELP_URL")
 );
+
+pub const NEW_COMMAND: &str = "new";
 
 pub const V2: u64 = MessageFlags::IS_COMPONENTS_V2.bits();
 
@@ -142,6 +146,20 @@ impl Bot {
 					tracing::warn!(%error, "couldn't update the bot's About text");
 				}
 			}
+		}
+		let new = CommandBuilder::new(
+			NEW_COMMAND,
+			"Open a new ticket for a different problem",
+			CommandType::ChatInput
+		)
+		.contexts([InteractionContextType::BotDm])
+		.build();
+		if let Err(error) = http
+			.interaction(application.id)
+			.set_global_commands(&[new])
+			.await
+		{
+			tracing::warn!(%error, "couldn't register the bot's commands");
 		}
 		Ok(Self {
 			http,

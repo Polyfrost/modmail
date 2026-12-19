@@ -109,6 +109,12 @@ fn handle(service: &Arc<Service>, event: Event) {
 				tokio::spawn(server::on_component(service.clone(), (*interaction).0));
 			}
 		}
+		Event::InteractionCreate(interaction)
+			if interaction.kind == InteractionType::ApplicationCommand
+				&& interaction.guild_id.is_none() =>
+		{
+			dm::on_command(service, (*interaction).0);
+		}
 		_ => guild_event(service, event)
 	}
 }

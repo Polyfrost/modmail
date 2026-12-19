@@ -28,7 +28,7 @@ use crate::{
 };
 
 const TYPING_EVERY: Duration = Duration::from_secs(8);
-const TYPING_CAP: Duration = Duration::from_mins(2);
+const TYPING_CAP: Duration = Duration::from_mins(5);
 const MAX_FILES: usize = 4;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -326,6 +326,14 @@ pub fn typing(service: &Arc<Service>, item: Value) {
 	};
 	let task = tokio::spawn(keep_typing(service.clone(), item));
 	service.start_typing(key, task.abort_handle());
+}
+
+pub fn typing_stopped(service: &Service, item: &Value) {
+	if let Some(user) = text(item, "discord_user_id")
+		&& let Some(seq) = service.typing_ticket(user)
+	{
+		service.stop_typing(user, seq);
+	}
 }
 
 async fn keep_typing(service: Arc<Service>, item: Value) {

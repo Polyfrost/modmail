@@ -8,7 +8,7 @@ use twilight_model::{
 	http::interaction::{InteractionResponse, InteractionResponseType},
 	id::{
 		Id,
-		marker::{ChannelMarker, MessageMarker}
+		marker::{ChannelMarker, InteractionMarker, MessageMarker}
 	}
 };
 
@@ -22,14 +22,16 @@ use crate::{
 		InboundAttachment,
 		Interaction as InteractionBody
 	},
-	discord::{SendError, V2, avatar_url, is_v2, parse_id, send_json},
+	discord::{NEW_COMMAND, SendError, V2, avatar_url, is_v2, parse_id, send_json},
 	serial::Lane,
 	service::Service
 };
 
 pub const FALLBACK: &str = "Support is having trouble right now. Wait a few minutes, \
-                            then send your message again.";
+                            then try again.";
 const ATTEMPTS: u32 = 3;
+/// The backend's id for its New ticket button.
+const NEW_TICKET_ID: &str = "newticket";
 
 pub async fn retry<T, F, Fut>(mut call: F) -> Result<T, BackendError>
 where
@@ -58,18 +60,9 @@ where
 	}
 }
 
-fn fallback_card() -> Value {
-	json!([{
-		"type": 17,
-		"accent_color": 0x4E5058,
-		"components": [{ "type": 10, "content": FALLBACK }],
-	}])
-}
-
 pub fn fallback_reply() -> BotReply {
 	BotReply {
-		components: Some(fallback_card()),
-		flags: Some(V2),
+		content: Some(FALLBACK.to_owned()),
 		..BotReply::default()
 	}
 }
@@ -280,6 +273,96 @@ pub async fn recover(service: Arc<Service>) {
 	tracing::info!(recovered, "downtime recovery done");
 }
 
+/// Waits behind the messages sent before it, or the last of them would land in
+/// the new ticket.
+pub fn on_command(service: &Arc<Service>, interaction: Interaction) {
+	let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref()
+	else {
+		return;
+	};
+	if data.name != NEW_COMMAND {
+		return;
+	}
+	let Some(channel_id) = interaction.channel.as_ref().map(|channel| channel.id) else {
+		return;
+	};
+	let deferred = tokio::spawn(defer_command(
+		service.clone(),
+		interaction.id,
+		interaction.token.clone()
+	));
+	let job = {
+		let service = service.clone();
+		async move {
+			if deferred.await.unwrap_or(false) {
+				new_ticket(service, interaction).await;
+			}
+		}
+	};
+	service.serial.push(Lane::Inbound(channel_id), job);
+}
+
+async fn new_ticket(service: Arc<Service>, interaction: Interaction) {
+	let bot = &service.bot;
+	let (Some(user), Some(channel)) =
+		(interaction.user.as_ref(), interaction.channel.as_ref())
+	else {
+		return;
+	};
+	bot.remember_dm(user.id, channel.id);
+	let body = InteractionBody {
+		discord_user_id: user.id.to_string(),
+		dm_channel_id: channel.id.to_string(),
+		discord_message_id: interaction.id.to_string(),
+		custom_id: NEW_TICKET_ID.to_owned(),
+		values: Vec::new(),
+		locale: interaction.locale.clone(),
+		guild_joined_at: service.joined_at(user.id).await
+	};
+	let reply = match retry(|| service.backend.interaction(&body)).await {
+		Ok(result) => {
+			service.backend_ok();
+			result.reply
+		}
+		Err(error) => {
+			tracing::warn!(%error, "couldn't relay a command");
+			None
+		}
+	};
+	let Some(bytes) = reply_body(&reply.unwrap_or_else(fallback_reply), false)
+		.and_then(|body| serde_json::to_vec(&body).ok())
+	else {
+		return;
+	};
+	if let Err(error) = bot
+		.http
+		.interaction(bot.application_id)
+		.update_response(&interaction.token)
+		.payload_json(&bytes)
+		.await
+	{
+		tracing::warn!(error = %SendError::Http(error), "couldn't answer a command");
+	}
+}
+
+async fn defer_command(
+	service: Arc<Service>,
+	id: Id<InteractionMarker>,
+	token: String
+) -> bool {
+	let bot = &service.bot;
+	let client = bot.http.interaction(bot.application_id);
+	let defer = InteractionResponse {
+		kind: InteractionResponseType::DeferredChannelMessageWithSource,
+		data: None
+	};
+	if let Err(error) = client.create_response(id, &token, &defer).await {
+		tracing::warn!(error = %SendError::Http(error), "couldn't defer a command");
+		return false;
+	}
+	true
+}
+
 pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 	let bot = &service.bot;
 	let Some(InteractionData::MessageComponent(data)) = interaction.data.as_ref() else {
@@ -322,7 +405,10 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		}
 		Err(error) => {
 			tracing::warn!(%error, "couldn't relay a button press");
-			Some(press_fallback(interaction.message.as_ref()))
+			Some(BotReply {
+				ephemeral: true,
+				..fallback_reply()
+			})
 		}
 	};
 	let Some(reply) = reply else {
@@ -426,42 +512,24 @@ fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
 		.and_then(Value::as_array)
 		.map(|rows| rows.iter().filter(|row| is_row(row)).cloned().collect())
 		.unwrap_or_default();
-	let container = components
-		.iter_mut()
-		.find(|component| component.get("type").and_then(Value::as_u64) == Some(17))
-		.and_then(|container| container.get_mut("components"))
-		.and_then(Value::as_array_mut);
-	match container {
-		Some(children) => swap_rows(children, &rows),
-		None => swap_rows(&mut components, &rows)
+	let container = components.iter().position(|component| {
+		component.get("type").and_then(Value::as_u64) == Some(17)
+			&& component.get("components").is_some_and(Value::is_array)
+	});
+	let children = match container {
+		Some(at) => components[at]["components"].as_array_mut(),
+		None => Some(&mut components)
+	};
+	let Some(children) = children else {
+		return reply;
+	};
+	if let Some(content) = reply.content.as_deref().filter(|text| !text.is_empty()) {
+		*children = vec![json!({ "type": 10, "content": content })];
 	}
+	swap_rows(children, &rows);
 	BotReply {
 		components: Some(Value::Array(components)),
 		flags: Some(V2),
 		..reply
-	}
-}
-
-fn press_fallback(pressed: Option<&Message>) -> BotReply {
-	let v2 = pressed.filter(|message| {
-		message
-			.flags
-			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
-	});
-	let Some(Value::Array(mut components)) =
-		v2.and_then(|message| serde_json::to_value(&message.components).ok())
-	else {
-		return BotReply {
-			content: Some(FALLBACK.to_owned()),
-			update: true,
-			..BotReply::default()
-		};
-	};
-	components.push(json!({ "type": 10, "content": FALLBACK }));
-	BotReply {
-		components: Some(Value::Array(components)),
-		flags: Some(V2),
-		update: true,
-		..BotReply::default()
 	}
 }
