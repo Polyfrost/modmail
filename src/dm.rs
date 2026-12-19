@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub const FALLBACK: &str = "Support is having trouble right now. Wait a few minutes, \
-                            then send your message again.";
+                            then try again.";
 const ATTEMPTS: u32 = 3;
 /// The backend's id for its New ticket button.
 const NEW_TICKET_ID: &str = "newticket";
