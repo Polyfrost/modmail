@@ -405,7 +405,10 @@ pub async fn on_component(service: Arc<Service>, interaction: Interaction) {
 		}
 		Err(error) => {
 			tracing::warn!(%error, "couldn't relay a button press");
-			Some(press_fallback(interaction.message.as_ref()))
+			Some(BotReply {
+				ephemeral: true,
+				..fallback_reply()
+			})
 		}
 	};
 	let Some(reply) = reply else {
@@ -528,29 +531,5 @@ fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
 		components: Some(Value::Array(components)),
 		flags: Some(V2),
 		..reply
-	}
-}
-
-fn press_fallback(pressed: Option<&Message>) -> BotReply {
-	let v2 = pressed.filter(|message| {
-		message
-			.flags
-			.is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
-	});
-	let Some(Value::Array(mut components)) =
-		v2.and_then(|message| serde_json::to_value(&message.components).ok())
-	else {
-		return BotReply {
-			content: Some(FALLBACK.to_owned()),
-			ephemeral: true,
-			..BotReply::default()
-		};
-	};
-	components.push(json!({ "type": 10, "content": FALLBACK }));
-	BotReply {
-		components: Some(Value::Array(components)),
-		flags: Some(V2),
-		update: true,
-		..BotReply::default()
 	}
 }
