@@ -78,6 +78,8 @@ pub struct Inbound {
 	pub avatar: Option<String>,
 	pub dm_channel_id: String,
 	pub discord_message_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub reply_to_discord_message_id: Option<String>,
 	pub content: String,
 	pub attachments: Vec<InboundAttachment>,
 	#[serde(skip_serializing_if = "Option::is_none")]

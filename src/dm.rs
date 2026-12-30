@@ -3,7 +3,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 use serde_json::{Map, Value, json};
 use twilight_model::{
 	application::interaction::{Interaction, InteractionData},
-	channel::{Message, message::MessageFlags},
+	channel::{
+		Message,
+		message::{MessageFlags, MessageType}
+	},
 	gateway::payload::incoming::MessageDelete,
 	http::interaction::{InteractionResponse, InteractionResponseType},
 	id::{
@@ -105,6 +108,16 @@ pub fn on_message(service: &Arc<Service>, message: Message) {
 	service.serial.push(lane, relay(service.clone(), message));
 }
 
+/// A forward has a reference too, but it isn't a reply.
+fn replied_to(message: &Message) -> Option<String> {
+	message
+		.reference
+		.as_ref()
+		.filter(|_| message.kind == MessageType::Reply)
+		.and_then(|reference| reference.message_id)
+		.map(|id| id.to_string())
+}
+
 async fn relay(service: Arc<Service>, message: Message) {
 	let bot = &service.bot;
 	let body = Inbound {
@@ -114,6 +127,7 @@ async fn relay(service: Arc<Service>, message: Message) {
 		avatar: avatar_url(&message.author),
 		dm_channel_id: message.channel_id.to_string(),
 		discord_message_id: message.id.to_string(),
+		reply_to_discord_message_id: replied_to(&message),
 		content: message.content.clone(),
 		attachments: message
 			.attachments
@@ -531,5 +545,30 @@ fn into_card(reply: BotReply, pressed: Option<&Message>) -> BotReply {
 		components: Some(Value::Array(components)),
 		flags: Some(V2),
 		..reply
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{from_value, json};
+
+	use super::replied_to;
+
+	#[test]
+	fn only_a_reply_names_the_message_it_answers() {
+		let target = |kind: u8| {
+			let message = from_value(json!({
+				"id": "3", "channel_id": "2", "type": kind, "content": "",
+				"author": { "id": "1", "username": "a", "discriminator": "0", "avatar": null },
+				"timestamp": "2026-12-31T00:00:00.000000+00:00", "edited_timestamp": null,
+				"tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+				"attachments": [], "embeds": [], "pinned": false,
+				"message_reference": { "message_id": "9", "channel_id": "2" }
+			}))
+			.expect("a message");
+			replied_to(&message)
+		};
+		assert_eq!(target(19).as_deref(), Some("9"));
+		assert_eq!(target(0), None);
 	}
 }
