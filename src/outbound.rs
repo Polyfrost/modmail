@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::{Map, Value, json};
+use twilight_http::request::channel::reaction::RequestReactionType;
 use twilight_model::{
 	http::attachment::Attachment,
 	id::{
@@ -15,7 +16,9 @@ use crate::{
 		Bot,
 		SendError,
 		classify,
+		classify_reaction,
 		edit_json,
+		is_unknown_emoji,
 		is_unknown_message,
 		is_v2,
 		nonce_for,
@@ -100,6 +103,7 @@ async fn handle(service: &Service, kind: &str, delivery_id: &str, item: &Value) 
 		"DeliverMessage" => deliver(service, delivery_id, item).await,
 		"EditMessage" => edit(bot, item).await,
 		"DeleteMessage" => delete(service, bot, item).await,
+		"ReactMessage" => react(bot, item).await,
 		"RefreshAttachment" => return refresh(bot, delivery_id, item).await,
 		"PostPanel" => panel(bot, delivery_id, item).await,
 		_ => Err(AckError::Transient)
@@ -253,6 +257,33 @@ async fn delete(
 		Err(error) if is_unknown_message(&error) => Ok(message_id),
 		Err(error) => Err(classify(&error))
 	}
+}
+
+async fn react(bot: &Bot, item: &Value) -> Result<Id<MessageMarker>, AckError> {
+	let message_id = text(item, "discord_message_id")
+		.and_then(parse_id::<MessageMarker>)
+		.ok_or(AckError::UnknownMessage)?;
+	let channel_id = user_channel(bot, item).await?;
+	if let Some(name) = text(item, "remove") {
+		let emoji = RequestReactionType::Unicode { name };
+		match bot
+			.http
+			.delete_current_user_reaction(channel_id, message_id, &emoji)
+			.await
+		{
+			Ok(_) => {}
+			Err(error) if is_unknown_emoji(&error) => {}
+			Err(error) => return Err(classify_reaction(&error))
+		}
+	}
+	if let Some(name) = text(item, "add") {
+		let emoji = RequestReactionType::Unicode { name };
+		bot.http
+			.create_reaction(channel_id, message_id, &emoji)
+			.await
+			.map_err(|error| classify_reaction(&error))?;
+	}
+	Ok(message_id)
 }
 
 async fn refresh(bot: &Bot, delivery_id: &str, item: &Value) -> Value {
