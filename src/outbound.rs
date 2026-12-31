@@ -82,6 +82,12 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 			let posted =
 				text(&ack, "discord_message_id").and_then(parse_id::<MessageMarker>);
 			service.finish_delivery(&delivery_id, ack);
+			if kind == "DeliverMessage"
+				&& let Some(user) = text(&item, "discord_user_id").and_then(parse_id)
+			{
+				let service = service.clone();
+				tokio::spawn(async move { service.check_member(user).await });
+			}
 			if kind == "PostPanel"
 				&& let Some(posted) = posted
 			{
