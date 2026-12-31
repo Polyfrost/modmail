@@ -36,9 +36,45 @@ pub enum Begin {
 	Done(Value)
 }
 
-pub enum Delivery {
+enum Delivery {
 	Running,
 	Done(Value, Instant)
+}
+
+#[derive(Default)]
+struct Deliveries(HashMap<String, Delivery>);
+
+impl Deliveries {
+	fn begin(&mut self, delivery_id: &str) -> Begin {
+		match self.0.get(delivery_id) {
+			Some(Delivery::Running) => return Begin::Running,
+			Some(Delivery::Done(ack, at)) if at.elapsed() < DELIVERY_TTL => {
+				return Begin::Done(ack.clone());
+			}
+			_ => {}
+		}
+		if self.0.len() > 2000 {
+			self.0.retain(|_, state| match state {
+				Delivery::Running => true,
+				Delivery::Done(_, at) => at.elapsed() < DELIVERY_TTL
+			});
+		}
+		self.0.insert(delivery_id.to_owned(), Delivery::Running);
+		Begin::Fresh
+	}
+
+	/// The backend retries a failed delivery under the same ID, so only a
+	/// success is kept to answer a repeat with.
+	fn finish(&mut self, delivery_id: &str, ack: &Value) {
+		if ack.get("error").is_some() {
+			self.0.remove(delivery_id);
+		} else {
+			self.0.insert(
+				delivery_id.to_owned(),
+				Delivery::Done(ack.clone(), Instant::now())
+			);
+		}
+	}
 }
 
 type Members = HashMap<Id<UserMarker>, (Option<String>, Instant)>;
@@ -56,7 +92,7 @@ pub struct Service {
 	members: Mutex<Members>,
 	member_checks: Semaphore,
 	deleted: Mutex<RecentIds<Id<MessageMarker>>>,
-	deliveries: Mutex<HashMap<String, Delivery>>,
+	deliveries: Mutex<Deliveries>,
 	edits: Mutex<RecentIds<(Id<MessageMarker>, i64)>>,
 	typing: Mutex<HashMap<String, (u64, AbortHandle)>>,
 	typing_seq: AtomicU64
@@ -134,7 +170,7 @@ impl Service {
 			members: Mutex::new(HashMap::new()),
 			member_checks: Semaphore::new(1),
 			deleted: Mutex::new(RecentIds::new()),
-			deliveries: Mutex::new(HashMap::new()),
+			deliveries: Mutex::new(Deliveries::default()),
 			edits: Mutex::new(RecentIds::new()),
 			typing: Mutex::new(HashMap::new()),
 			typing_seq: AtomicU64::new(0)
@@ -235,29 +271,11 @@ impl Service {
 	}
 
 	pub fn begin_delivery(&self, delivery_id: &str) -> Begin {
-		let mut deliveries = lock(&self.deliveries);
-		match deliveries.get(delivery_id) {
-			Some(Delivery::Running) => return Begin::Running,
-			Some(Delivery::Done(ack, at)) if at.elapsed() < DELIVERY_TTL => {
-				return Begin::Done(ack.clone());
-			}
-			_ => {}
-		}
-		if deliveries.len() > 2000 {
-			deliveries.retain(|_, state| match state {
-				Delivery::Running => true,
-				Delivery::Done(_, at) => at.elapsed() < DELIVERY_TTL
-			});
-		}
-		deliveries.insert(delivery_id.to_owned(), Delivery::Running);
-		Begin::Fresh
+		lock(&self.deliveries).begin(delivery_id)
 	}
 
 	pub fn finish_delivery(&self, delivery_id: &str, ack: Value) {
-		lock(&self.deliveries).insert(
-			delivery_id.to_owned(),
-			Delivery::Done(ack.clone(), Instant::now())
-		);
+		lock(&self.deliveries).finish(delivery_id, &ack);
 		self.stream.send(ack);
 	}
 }
@@ -267,7 +285,19 @@ mod tests {
 	use serde_json::json;
 	use twilight_model::id::Id;
 
-	use super::{member_frame, membership};
+	use super::{Begin, Deliveries, member_frame, membership};
+
+	#[test]
+	fn a_failed_delivery_runs_again_and_a_sent_one_does_not() {
+		let mut deliveries = Deliveries::default();
+		assert!(matches!(deliveries.begin("a"), Begin::Fresh));
+		assert!(matches!(deliveries.begin("a"), Begin::Running));
+		deliveries.finish("a", &json!({ "delivery_id": "a", "error": "transient" }));
+		assert!(matches!(deliveries.begin("a"), Begin::Fresh));
+		let sent = json!({ "delivery_id": "a", "discord_message_id": "1" });
+		deliveries.finish("a", &sent);
+		assert!(matches!(deliveries.begin("a"), Begin::Done(ack) if ack == sent));
+	}
 
 	#[test]
 	fn only_an_unknown_member_counts_as_having_left() {
