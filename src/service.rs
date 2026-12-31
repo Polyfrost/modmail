@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::task::AbortHandle;
+use tokio::{sync::Semaphore, task::AbortHandle};
 use twilight_model::id::{
 	Id,
 	marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker}
@@ -54,6 +54,7 @@ pub struct Service {
 	presence: AtomicBool,
 	fallback: Mutex<HashSet<Id<ChannelMarker>>>,
 	members: Mutex<Members>,
+	member_checks: Semaphore,
 	deleted: Mutex<RecentIds<Id<MessageMarker>>>,
 	deliveries: Mutex<HashMap<String, Delivery>>,
 	edits: Mutex<RecentIds<(Id<MessageMarker>, i64)>>,
@@ -131,6 +132,7 @@ impl Service {
 			presence: AtomicBool::new(false),
 			fallback: Mutex::new(HashSet::new()),
 			members: Mutex::new(HashMap::new()),
+			member_checks: Semaphore::new(1),
 			deleted: Mutex::new(RecentIds::new()),
 			deliveries: Mutex::new(HashMap::new()),
 			edits: Mutex::new(RecentIds::new()),
@@ -209,6 +211,15 @@ impl Service {
 		}
 		members.insert(user_id, (joined.clone(), Instant::now()));
 		joined
+	}
+
+	/// Looks a player up in the background, one at a time. Discord's rate
+	/// limiter runs member lookups in order, so a bulk send would otherwise
+	/// hold up the lookup an incoming message waits for.
+	pub async fn check_member(&self, user_id: Id<UserMarker>) {
+		if let Ok(_permit) = self.member_checks.acquire().await {
+			self.joined_at(user_id).await;
+		}
 	}
 
 	pub fn mark_deleted(&self, message_id: Id<MessageMarker>) {
