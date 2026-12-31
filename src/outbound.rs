@@ -29,7 +29,7 @@ use crate::{
 
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 const TYPING_CAP: Duration = Duration::from_mins(5);
-const MAX_FILES: usize = 4;
+const MAX_FILES: usize = 10;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 fn text<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
@@ -153,12 +153,17 @@ fn message_body(item: &Value, delivery_id: &str) -> Value {
 	Value::Object(body)
 }
 
+fn listed_files(item: &Value) -> impl Iterator<Item = &Value> {
+	item.get("files")
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.take(MAX_FILES)
+}
+
 async fn files_of(service: &Service, item: &Value) -> Result<Vec<Attachment>, AckError> {
-	let Some(listed) = item.get("files").and_then(Value::as_array) else {
-		return Ok(Vec::new());
-	};
 	let mut files = Vec::new();
-	for (id, file) in (0u64..).zip(listed.iter().take(MAX_FILES)) {
+	for (id, file) in (0u64..).zip(listed_files(item)) {
 		let (Some(name), Some(url)) = (text(file, "filename"), text(file, "url")) else {
 			return Err(AckError::Transient);
 		};
@@ -352,4 +357,18 @@ async fn keep_typing(service: Arc<Service>, item: Value) {
 		}
 	})
 	.await;
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::listed_files;
+
+	#[test]
+	fn a_message_carries_as_many_files_as_discord_takes() {
+		let item = json!({ "files": vec![json!({}); 11] });
+		assert_eq!(listed_files(&item).count(), 10);
+		assert_eq!(listed_files(&json!({})).count(), 0);
+	}
 }
