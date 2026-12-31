@@ -28,6 +28,7 @@ use crate::{
 const MEMBER_TTL: Duration = Duration::from_mins(10);
 const DELIVERY_TTL: Duration = Duration::from_mins(15);
 const RECENT_IDS: usize = 2000;
+const UNKNOWN_MEMBER: u64 = 10007;
 
 pub enum Begin {
 	Fresh,
@@ -91,6 +92,24 @@ impl<T: Copy + Eq + std::hash::Hash> RecentIds<T> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 	mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The join date, or `None` inside when Discord says the user isn't in the
+/// server. A lookup that failed says nothing about them.
+fn membership(looked_up: Result<Option<String>, Option<u64>>) -> Option<Option<String>> {
+	match looked_up {
+		Ok(joined) => joined.map(Some),
+		Err(Some(UNKNOWN_MEMBER)) => Some(None),
+		Err(_) => None
+	}
+}
+
+fn member_frame(user_id: Id<UserMarker>, joined_at: Option<&str>) -> Value {
+	json!({
+		"type": "Member",
+		"discord_user_id": user_id.to_string(),
+		"guild_joined_at": joined_at,
+	})
 }
 
 impl Service {
@@ -174,14 +193,16 @@ impl Service {
 		{
 			return joined.clone();
 		}
-		let joined = match self.bot.http.guild_member(self.guild_id, user_id).await {
-			Ok(response) => match response.model().await {
-				Ok(member) => member.joined_at.map(|at| at.iso_8601().to_string()),
-				Err(_) => return None
-			},
-			Err(error) if crate::discord::api_code(&error) == Some(10007) => None,
-			Err(_) => return None
+		let member = match self.bot.http.guild_member(self.guild_id, user_id).await {
+			Ok(response) => response
+				.model()
+				.await
+				.map(|member| member.joined_at.map(|at| at.iso_8601().to_string()))
+				.map_err(|_| None),
+			Err(error) => Err(crate::discord::api_code(&error))
 		};
+		let joined = membership(member)?;
+		self.stream.send(member_frame(user_id, joined.as_deref()));
 		let mut members = lock(&self.members);
 		if members.len() > 5000 {
 			members.retain(|_, (_, at)| at.elapsed() < MEMBER_TTL);
@@ -227,5 +248,30 @@ impl Service {
 			Delivery::Done(ack.clone(), Instant::now())
 		);
 		self.stream.send(ack);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+	use twilight_model::id::Id;
+
+	use super::{member_frame, membership};
+
+	#[test]
+	fn only_an_unknown_member_counts_as_having_left() {
+		let joined = Some("2026-01-01T00:00:00Z".to_owned());
+		assert_eq!(membership(Ok(joined.clone())), Some(joined));
+		assert_eq!(membership(Err(Some(10007))), Some(None));
+		assert_eq!(membership(Err(Some(10004))), None);
+		assert_eq!(membership(Err(None)), None);
+	}
+
+	#[test]
+	fn a_player_who_left_is_reported_without_a_join_date() {
+		assert_eq!(
+			member_frame(Id::new(5), None),
+			json!({ "type": "Member", "discord_user_id": "5", "guild_joined_at": null })
+		);
 	}
 }
