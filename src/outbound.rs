@@ -63,8 +63,9 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 		_ => text(&item, "discord_user_id").map(|user| Lane::Outbound(user.to_owned()))
 	};
 	let typing = match (kind, &lane) {
-		("DeliverMessage", Some(Lane::Outbound(user))) =>
-			service.typing_ticket(user).map(|seq| (user.clone(), seq)),
+		("DeliverMessage", Some(Lane::Outbound(user))) => service
+			.typing_ticket(user)
+			.map(|seq| (user.clone(), seq)),
 		_ => None
 	};
 	let kind = kind.to_owned();
@@ -315,12 +316,7 @@ async fn remove_old_panel(service: &Service, item: &Value, posted: Id<MessageMar
 		return;
 	}
 	service.mark_deleted(old_message);
-	match service
-		.bot
-		.http
-		.delete_message(old_channel, old_message)
-		.await
-	{
+	match service.bot.http.delete_message(old_channel, old_message).await {
 		Ok(_) => {}
 		Err(error) if is_unknown_message(&error) => {}
 		Err(error) => {
