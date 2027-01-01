@@ -88,7 +88,7 @@ pub fn classify(error: &HttpError) -> AckError {
 }
 
 /// A reaction Discord turns down stays turned down, whatever the code, such as
-/// a player who blocked the bot. Trying again only holds up their replies.
+/// a player who blocked the bot.
 pub fn classify_reaction(error: &HttpError) -> AckError {
 	let status = match error.kind() {
 		ErrorType::Response { status, .. } => Some(status.get()),
