@@ -62,7 +62,7 @@ pub fn accept(service: &Arc<Service>, kind: &str, item: Value) {
 	}
 	let lane = match kind {
 		"PostPanel" => Some(Lane::Panel),
-		"RefreshAttachment" => None,
+		"RefreshAttachment" | "ReactMessage" => None,
 		_ => text(&item, "discord_user_id").map(|user| Lane::Outbound(user.to_owned()))
 	};
 	let typing = match (kind, &lane) {
