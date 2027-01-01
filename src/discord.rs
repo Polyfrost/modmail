@@ -28,6 +28,8 @@ const ABOUT: &str = concat!(
 	env!("HELP_URL")
 );
 
+const UNKNOWN_EMOJI: u64 = 10014;
+
 pub const NEW_COMMAND: &str = "new";
 
 pub const V2: u64 = MessageFlags::IS_COMPONENTS_V2.bits();
@@ -85,6 +87,23 @@ pub fn classify(error: &HttpError) -> AckError {
 	}
 }
 
+/// A reaction Discord turns down stays turned down, whatever the code, such as
+/// a player who blocked the bot.
+pub fn classify_reaction(error: &HttpError) -> AckError {
+	let status = match error.kind() {
+		ErrorType::Response { status, .. } => Some(status.get()),
+		_ => None
+	};
+	reaction_error(classify(error), status)
+}
+
+fn reaction_error(error: AckError, status: Option<u16>) -> AckError {
+	match (error, status) {
+		(AckError::Transient, Some(400..=499)) => AckError::Forbidden,
+		_ => error
+	}
+}
+
 pub fn api_code(error: &HttpError) -> Option<u64> {
 	match error.kind() {
 		ErrorType::Response {
@@ -97,6 +116,10 @@ pub fn api_code(error: &HttpError) -> Option<u64> {
 
 pub fn is_unknown_message(error: &HttpError) -> bool {
 	matches!(api_code(error), Some(10008 | 10003))
+}
+
+pub fn is_unknown_emoji(error: &HttpError) -> bool {
+	api_code(error) == Some(UNKNOWN_EMOJI)
 }
 
 pub fn avatar_url(user: &User) -> Option<String> {
@@ -282,5 +305,22 @@ impl std::fmt::Display for SendError {
 			Self::Encode => f.write_str("couldn't encode the message"),
 			Self::Decode => f.write_str("couldn't read Discord's answer")
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{AckError, reaction_error};
+
+	#[test]
+	fn a_refused_reaction_is_final() {
+		let error = |status| reaction_error(AckError::Transient, status);
+		assert_eq!(error(Some(403)), AckError::Forbidden);
+		assert_eq!(error(Some(502)), AckError::Transient);
+		assert_eq!(error(None), AckError::Transient);
+		assert_eq!(
+			reaction_error(AckError::RateLimited, Some(429)),
+			AckError::RateLimited
+		);
 	}
 }
