@@ -270,6 +270,13 @@ async fn react(bot: &Bot, item: &Value) -> Result<Id<MessageMarker>, AckError> {
 		.and_then(parse_id::<MessageMarker>)
 		.ok_or(AckError::UnknownMessage)?;
 	let channel_id = user_channel(bot, item).await?;
+	if let Some(name) = text(item, "add") {
+		let emoji = RequestReactionType::Unicode { name };
+		bot.http
+			.create_reaction(channel_id, message_id, &emoji)
+			.await
+			.map_err(|error| classify_reaction(&error))?;
+	}
 	if let Some(name) = text(item, "remove") {
 		let emoji = RequestReactionType::Unicode { name };
 		match bot
@@ -281,13 +288,6 @@ async fn react(bot: &Bot, item: &Value) -> Result<Id<MessageMarker>, AckError> {
 			Err(error) if is_unknown_emoji(&error) => {}
 			Err(error) => return Err(classify_reaction(&error))
 		}
-	}
-	if let Some(name) = text(item, "add") {
-		let emoji = RequestReactionType::Unicode { name };
-		bot.http
-			.create_reaction(channel_id, message_id, &emoji)
-			.await
-			.map_err(|error| classify_reaction(&error))?;
 	}
 	Ok(message_id)
 }
